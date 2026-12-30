@@ -218,13 +218,13 @@ struct ParallelForJobData {
             "If mutable state is required across workers, pass it via thread-safe references (e.g. std::ref) "
             "with atomic or synchronized operations.");
 
-    ParallelForJobData(uint32_t const start, uint32_t const count, uint32_t const chunkSize,
-            uint32_t const totalWorkers, Functor functor) noexcept
-            : start(start),
-              count(count),
-              chunkSize(std::max<uint32_t>(1, chunkSize)),
+    ParallelForJobData(uint32_t first, uint32_t length, uint32_t chunk,
+            uint32_t totalWorkers, Functor callback) noexcept
+            : start(first),
+              count(length),
+              chunkSize(std::max<uint32_t>(1, chunk)),
               activeWorkers(totalWorkers),
-              functor(std::move(functor)) {
+              functor(std::move(callback)) {
     }
 
     // Work-stealing loop: dynamically claims slices of chunkSize items until exhaustion.

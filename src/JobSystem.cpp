@@ -27,13 +27,21 @@
 namespace fjl {
 
 struct alignas(64) JobSystem::ThreadState {
-    std::atomic<uint16_t> nextJob{0};
-    detail::WorkStealingDequeue<uint16_t, MAX_JOB_COUNT> workQueue;
-    alignas(64) JobSystem* js = nullptr;
-    ThreadState* previous = nullptr;
-    std::thread thread;
-    std::minstd_rand rndGen;
-    bool adopted = false; // guarded by mWaiterLock
+    // Keep nextJob next to the deque indices, isolated from owner-only fields.
+    struct Shared {
+        std::atomic<uint16_t> nextJob{0};
+        detail::WorkStealingDequeue<uint16_t, MAX_JOB_COUNT> workQueue;
+    } shared;
+    std::byte sharedPadding[64 - sizeof(Shared) % 64];
+
+    struct Owner {
+        JobSystem* js = nullptr;
+        ThreadState* previous = nullptr;
+        std::thread thread;
+        std::minstd_rand rndGen;
+        bool adopted = false; // guarded by mWaiterLock
+    } owner;
+    std::byte ownerPadding[64 - sizeof(Owner) % 64];
 };
 
 // Each thread can participate in multiple independent systems.
@@ -63,19 +71,19 @@ JobSystem::JobSystem(uint32_t workers, uint32_t external)
     mThreadStates = std::make_unique<ThreadState[]>(mCapacity);
     for (uint32_t i = 0; i < mCapacity; ++i) {
         auto& state = mThreadStates[i];
-        state.js = this;
-        state.rndGen.seed(1337u + i);
+        state.owner.js = this;
+        state.owner.rndGen.seed(1337u + i);
     }
     uint32_t started = 0;
     try {
         for (; started < workers; ++started) {
             auto& state = mThreadStates[started];
-            state.thread = std::thread(&JobSystem::loop, this, &state);
+            state.owner.thread = std::thread(&JobSystem::loop, this, &state);
         }
     } catch (...) {
         requestExit();
         while (started) {
-            mThreadStates[--started].thread.join();
+            mThreadStates[--started].owner.thread.join();
         }
         throw;
     }
@@ -93,13 +101,13 @@ JobSystem::~JobSystem() {
     }
     requestExit();
     for (uint16_t i = 0; i < mThreadCount; ++i) {
-        mThreadStates[i].thread.join();
+        mThreadStates[i].owner.thread.join();
     }
 }
 
 JobSystem::ThreadState* JobSystem::findState() const noexcept {
-    for (auto* state = sCurrent; state; state = state->previous) {
-        if (state->js == this) {
+    for (auto* state = sCurrent; state; state = state->owner.previous) {
+        if (state->owner.js == this) {
             return state;
         }
     }
@@ -121,9 +129,9 @@ void JobSystem::adopt() {
     std::lock_guard<std::mutex> lock(mWaiterLock);
     for (uint16_t i = mThreadCount; i < mCapacity; ++i) {
         auto& state = mThreadStates[i];
-        if (!state.adopted) {
-            state.adopted = true;
-            state.previous = sCurrent;
+        if (!state.owner.adopted) {
+            state.owner.adopted = true;
+            state.owner.previous = sCurrent;
             sCurrent = &state;
             if (i >= mActiveThreadCount.load(std::memory_order_relaxed)) {
                 mActiveThreadCount.store(uint16_t(i + 1), std::memory_order_relaxed);
@@ -137,15 +145,15 @@ void JobSystem::adopt() {
 void JobSystem::emancipate() {
     auto& state = getState();
     std::lock_guard<std::mutex> lock(mWaiterLock);
-    if (!state.adopted) {
+    if (!state.owner.adopted) {
         throw std::logic_error("A worker cannot leave its own pool");
     }
     auto** link = &sCurrent;
     while (*link != &state) {
-        link = &(*link)->previous;
+        link = &(*link)->owner.previous;
     }
-    *link = state.previous;
-    state.adopted = false;
+    *link = state.owner.previous;
+    state.owner.adopted = false;
     // Keep this queue visible to thieves even if it no longer has an owner.
 }
 
@@ -294,10 +302,10 @@ void JobSystem::put(ThreadState& state, Job const* job) noexcept {
     uint16_t const index = uint16_t(job - mJobs.get() + 1);
 
     // Try to put into the fast 1-slot nextJob cache
-    uint16_t const prev = state.nextJob.exchange(index, std::memory_order_release);
+    uint16_t const prev = state.shared.nextJob.exchange(index, std::memory_order_release);
     if (prev != 0) {
         // If nextJob was already occupied, push the older job into the workQueue
-        state.workQueue.push(prev);
+        state.shared.workQueue.push(prev);
     }
 
     // Sequentially consistent write-read pairing (Dekker pattern):
@@ -315,7 +323,7 @@ void JobSystem::put(ThreadState& state, Job const* job) noexcept {
 
 JobSystem::Job* JobSystem::pop(ThreadState& state) noexcept {
     // 1. First check our 1-slot nextJob continuation bypass
-    uint16_t const nextIdx = state.nextJob.exchange(0, std::memory_order_acquire);
+    uint16_t const nextIdx = state.shared.nextJob.exchange(0, std::memory_order_acquire);
     if (nextIdx != 0) {
         mActiveJobs.fetch_sub(1, std::memory_order_relaxed);
         return &mJobs.get()[nextIdx - 1];
@@ -327,7 +335,7 @@ JobSystem::Job* JobSystem::pop(ThreadState& state) noexcept {
     // contention-free. Gating pop() on global active job counters would cause owner threads to
     // starve and falsely skip their own runnable jobs if a concurrent stealer has speculatively
     // decremented mActiveJobs.
-    size_t const index = state.workQueue.pop();
+    size_t const index = state.shared.workQueue.pop();
     assert(index <= MAX_JOB_COUNT);
     Job* const job = !index ? nullptr : &mJobs.get()[index - 1];
     if (job) {
@@ -338,16 +346,16 @@ JobSystem::Job* JobSystem::pop(ThreadState& state) noexcept {
 
 JobSystem::Job* JobSystem::stealFrom(ThreadState& victim) noexcept {
     // 1. Try to steal from victim's workQueue
-    size_t const index = victim.workQueue.steal();
+    size_t const index = victim.shared.workQueue.steal();
     if (index != 0) {
         assert(index <= MAX_JOB_COUNT);
         return &mJobs.get()[index - 1];
     }
 
     // 2. If workQueue is empty, try to steal victim's nextJob
-    uint16_t victimNext = victim.nextJob.load(std::memory_order_relaxed);
+    uint16_t victimNext = victim.shared.nextJob.load(std::memory_order_relaxed);
     if (victimNext != 0) {
-        if (victim.nextJob.compare_exchange_strong(victimNext, 0,
+        if (victim.shared.nextJob.compare_exchange_strong(victimNext, 0,
                 std::memory_order_acquire, std::memory_order_relaxed)) {
             return &mJobs.get()[victimNext - 1];
         }
@@ -368,7 +376,7 @@ inline JobSystem::ThreadState* JobSystem::getStateToStealFrom(ThreadState& state
             // Fast range reduction (Lemire 2016, "Fast Random Integer Generation in an Interval",
             // ACM Transactions on Modeling and Computer Simulation): avoids expensive hardware
             // integer division (%) by scaling the 31-bit random integer as a fixed-point fraction.
-            uint16_t const index = uint16_t((uint64_t(state.rndGen()) * threadCount) >> 31);
+            uint16_t const index = uint16_t((uint64_t(state.owner.rndGen()) * threadCount) >> 31);
             assert(index < mCapacity);
             stateToStealFrom = &threadStates[index];
             // don't steal from our own queue

@@ -95,7 +95,7 @@ void cancellationAndLifetime() {
 void exhaustion() {
     JobSystem js(2);
     js.adopt();
-    std::atomic<int> count{0};
+    std::atomic<uint32_t> count{0};
     auto* job = parallel_for(js, nullptr, 0u, 1000u,
             [&](uint32_t, uint32_t n) { count += n; });
     std::vector<Job*> slots(JobSystem::MAX_JOB_COUNT - 1);

@@ -63,9 +63,13 @@ class WorkStealingDequeue {
 
     // NOTE: it's not safe to return a reference because getItemAt() can be called
     // concurrently and the caller could std::move() the item unsafely.
-    TYPE getItemAt(index_t index) noexcept { return mItems[index & MASK].load(std::memory_order_relaxed); }
+    TYPE getItemAt(index_t index) noexcept {
+        return mItems[static_cast<size_t>(index) & MASK].load(std::memory_order_relaxed);
+    }
 
-    void setItemAt(index_t index, TYPE item) noexcept { mItems[index & MASK].store(item, std::memory_order_relaxed); }
+    void setItemAt(index_t index, TYPE item) noexcept {
+        mItems[static_cast<size_t>(index) & MASK].store(item, std::memory_order_relaxed);
+    }
 
 public:
     using value_type = TYPE;
