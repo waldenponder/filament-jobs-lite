@@ -27,9 +27,10 @@ logging framework, tracing backend or rendering engine is required.
 
 ## Use the source
 
-The minimum language standard is C++14. C++17 builds are also tested. The public
-C++ namespace is `utils`. When upgrading, change `fjl::JobSystem` to `utils::JobSystem`
-and `fjl::jobs` to `utils::jobs`. Keep the same include paths and CMake targets.
+The minimum language standard is C++14. C++17 builds are also tested. Include
+`<utils/JobSystem.h>` and use `utils::JobSystem` and `utils::jobs`. The header layout
+matches Filament. When upgrading, replace the old header tree and update your
+include directives. The include root remains `include/` and the CMake targets are unchanged.
 Use only one implementation of `utils::JobSystem` per binary to avoid collisions
 with Filament's own utils library.
 
@@ -60,7 +61,7 @@ c++ -std=c++14 -pthread -Iinclude src/JobSystem.cpp examples/basic.cpp -o exampl
 ## Example
 
 ```cpp
-#include <fjl/JobSystem.h>
+#include <utils/JobSystem.h>
 #include <vector>
 
 int main() {

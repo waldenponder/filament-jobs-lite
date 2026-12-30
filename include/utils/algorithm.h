@@ -17,7 +17,7 @@
 // Modified from Filament for fjl. See NOTICE for the source revision and changes.
 
 #pragma once
-#include <fjl/detail/compiler.h>
+#include <utils/compiler.h>
 #include <limits.h>
 #include <type_traits>
 

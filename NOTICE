@@ -4,18 +4,17 @@ This project includes modified portions of Google Filament (Apache License 2.0).
 Copyright (C) 2015, 2016, 2017, 2018, 2026 The Android Open Source Project
 https://github.com/google/filament/tree/4ba9a34739acd325f3fad13cbd5fde3ca8b33eac/libs/utils
 
-Upstream sources:
-  include/utils/JobSystem.h          -> include/fjl/JobSystem.h
-  src/JobSystem.cpp                  -> src/JobSystem.cpp
-  include/utils/WorkStealingDequeue.h -> include/fjl/detail/WorkStealingDequeue.h
-  include/private/utils/ThreadMap.h   -> src/ThreadMap.h
-  include/utils/Allocator.h          -> include/fjl/detail/Allocator.h
-  src/Allocator.cpp                  -> src/Allocator.inl
-  include/utils/{compiler,algorithm,architecture,memalign}.h -> include/fjl/detail/
+Upstream sources retained at their original paths relative to libs/utils:
+  include/utils/{JobSystem,WorkStealingDequeue,Allocator}.h
+  include/utils/{compiler,algorithm,architecture,memalign}.h
   include/utils/{Mutex,Condition}.h and their generic/ and linux/ backends
-                                     -> include/fjl/detail/ and its subdirectories
+  include/private/utils/ThreadMap.h
+  src/JobSystem.cpp
+  src/linux/futex.h
+
+Upstream sources built as part of JobSystem.cpp:
+  src/Allocator.cpp                  -> src/Allocator.inl
   src/linux/{Mutex,Condition}.cpp    -> src/linux/{Mutex,Condition}.inl
-  src/linux/futex.h                  -> src/linux/futex.h
 
 Changes include a reduced API and allocator policy set, C++14 compatibility,
 separate atomic free-list links, cancellation cleanup, shutdown draining,

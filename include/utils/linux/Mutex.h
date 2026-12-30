@@ -19,7 +19,7 @@
 #ifndef FJL_LINUX_MUTEX_H
 #define FJL_LINUX_MUTEX_H
 
-#include <fjl/detail/compiler.h>
+#include <utils/compiler.h>
 
 #include <atomic>
 

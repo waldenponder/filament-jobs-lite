@@ -18,7 +18,7 @@
 
 #pragma once
 
-#include <fjl/detail/compiler.h>
+#include <utils/compiler.h>
 #include <atomic>
 #include <cassert>
 #include <cstddef>

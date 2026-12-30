@@ -18,7 +18,7 @@
 
 #include "futex.h"
 
-#include <fjl/detail/linux/Mutex.h>
+#include <utils/linux/Mutex.h>
 
 namespace utils {
 namespace detail {

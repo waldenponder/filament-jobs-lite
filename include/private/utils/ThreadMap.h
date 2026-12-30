@@ -19,7 +19,7 @@
 #ifndef FJL_THREADMAP_H
 #define FJL_THREADMAP_H
 
-#include <fjl/detail/compiler.h>
+#include <utils/compiler.h>
 
 #include <algorithm>
 #include <atomic>

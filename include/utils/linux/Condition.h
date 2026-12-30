@@ -19,7 +19,7 @@
 #ifndef FJL_LINUX_CONDITION_H
 #define FJL_LINUX_CONDITION_H
 
-#include <fjl/detail/linux/Mutex.h>
+#include <utils/linux/Mutex.h>
 
 #include <atomic>
 #include <chrono>

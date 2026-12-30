@@ -18,12 +18,12 @@
 
 #pragma once
 
-#include <fjl/detail/Allocator.h>
-#include <fjl/detail/Condition.h>
-#include <fjl/detail/Mutex.h>
-#include <fjl/detail/WorkStealingDequeue.h>
-#include <fjl/detail/architecture.h>
-#include <fjl/detail/memalign.h>
+#include <utils/Allocator.h>
+#include <utils/Condition.h>
+#include <utils/Mutex.h>
+#include <utils/WorkStealingDequeue.h>
+#include <utils/architecture.h>
+#include <utils/memalign.h>
 
 #include <algorithm>
 #include <atomic>

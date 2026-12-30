@@ -19,7 +19,7 @@
 #pragma once
 
 #if defined(__ANDROID__)
-#include <fjl/detail/linux/Condition.h>
+#include <utils/linux/Condition.h>
 #else
-#include <fjl/detail/generic/Condition.h>
+#include <utils/generic/Condition.h>
 #endif

@@ -16,7 +16,7 @@
 
 // Modified from Filament for fjl. See NOTICE for the source revision and changes.
 
-#include <fjl/detail/Allocator.h>
+#include <utils/Allocator.h>
 
 namespace utils {
 namespace detail {

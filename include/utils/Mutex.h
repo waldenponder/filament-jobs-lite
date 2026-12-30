@@ -18,12 +18,12 @@
 
 #pragma once
 
-#include <fjl/detail/compiler.h>
+#include <utils/compiler.h>
 #if !defined(__ANDROID__)
-#include <fjl/detail/generic/Mutex.h>
+#include <utils/generic/Mutex.h>
 #endif
 #if defined(__ANDROID__)
-#include <fjl/detail/linux/Mutex.h>
+#include <utils/linux/Mutex.h>
 #endif
 
 #include <mutex>

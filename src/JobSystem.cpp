@@ -16,11 +16,11 @@
 
 // Modified for filament-jobs-lite. See NOTICE for the upstream revision and changes.
 
-#include <fjl/JobSystem.h>
+#include <utils/JobSystem.h>
 
 #include "Allocator.inl"
-#include "ThreadMap.h"
-#include <fjl/detail/algorithm.h>
+#include <private/utils/ThreadMap.h>
+#include <utils/algorithm.h>
 
 #include <cstring>
 #include <exception>

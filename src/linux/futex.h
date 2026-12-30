@@ -19,7 +19,7 @@
 #ifndef FJL_LINUX_FUTEX_H
 #define FJL_LINUX_FUTEX_H
 
-#include <fjl/detail/compiler.h>
+#include <utils/compiler.h>
 
 #include <linux/futex.h>
 

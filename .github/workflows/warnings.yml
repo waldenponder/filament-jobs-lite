@@ -48,6 +48,13 @@ jobs:
           -DCMAKE_CXX_STANDARD=${{ matrix.standard }} -DCMAKE_CXX_STANDARD_REQUIRED=ON
           -DCMAKE_CXX_EXTENSIONS=OFF -DBUILD_SHARED_LIBS=ON -DBUILD_TESTING=ON
           "-DCMAKE_CXX_FLAGS=-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Werror"
+      - name: Check standalone utils headers
+        if: runner.os == 'Linux' && matrix.config == 'Debug'
+        run: |
+          for header in include/utils/*.h include/private/utils/ThreadMap.h; do
+            printf '#include <%s>\n' "${header#include/}" |
+              ${{ matrix.cxx }} -std=c++${{ matrix.standard }} -pthread -Iinclude -x c++ -fsyntax-only -Werror -Wall -Wextra -Wpedantic -
+          done
       - name: Compile source, example and tests
         run: cmake --build build --config ${{ matrix.config }} --parallel 2 --verbose
       - name: Run tests
