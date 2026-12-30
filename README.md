@@ -4,11 +4,26 @@ A source-only C++17 extraction of the [Filament JobSystem](https://github.com/go
 The scheduler retains per-thread work-stealing queues, a one-job fast path, parent/child
 completion, cooperative waits, and dynamically chunked `parallel_for`.
 
-The only dependencies are the C++ standard library and platform thread support.
-The implementation uses a fixed job pool with a mutex-protected free list, standard
-condition variables and thread-local registration. It omits Filament's general allocator,
-logging, tracing, CPU affinity, priorities, renderer, and platform-specific utilities.
-This is a reduced API.
+The required Filament utilities are included in the source tree. No Filament build,
+logging framework, tracing backend or rendering engine is required.
+
+## Implementation
+
+- The pool uses Filament's `Arena<ThreadSafeObjectPoolAllocator<Job>, NoLock>`.
+  The atomic free list uses a tagged head and a bump cursor. Recycled links are
+  separate atomic indices so speculative reads cannot overlap a live job's payload.
+  This adds 64 KiB for 16,384 slots on the tested 64-bit platforms.
+- Filament's `ThreadMap` associates thread IDs with worker state. An atomic slot
+  mask handles adoption. Queue selection uses the upstream random engine and seed mixing.
+- Worker storage uses `STLAlignedAllocator` and Filament's cache-line alignment.
+  The upstream `Mutex` and `Condition` wrappers select the generic standard-library
+  backend on desktop Windows and Linux, and the futex implementation on Android.
+- Platform hooks follow Filament. Thread naming is supported on Windows, Linux
+  and Apple platforms. Priority hints apply on Android and Apple platforms.
+  `setThreadAffinityById` is opt-in on Linux. Unsupported hooks do nothing.
+- The public API is a subset. Local changes include destruction of cancelled
+  captures, draining submitted work at shutdown, atomic deque slots and a wide
+  parallel range cursor. See [NOTICE](NOTICE) for the pinned upstream revision.
 
 ## Use the source
 
@@ -26,13 +41,9 @@ fjl DLL, import library, or static archive. Add it once per final binary. The ex
 and tests are only built when this repository is the top-level project.
 
 For a Visual Studio project without CMake, enable C++17, add `include` to the include
-directories and compile `src/JobSystem.cpp` once. Keep these three files in place.
-
-```text
-include/fjl/JobSystem.h
-src/JobSystem.cpp
-src/WorkStealingDequeue.h
-```
+directories and compile `src/JobSystem.cpp` once. Copy the entire `include/` and
+`src/` directories together with `LICENSE` and `NOTICE`. The implementation
+includes the allocator and platform `.inl` files directly.
 
 On a POSIX toolchain with pthreads, a direct build looks like this.
 
@@ -87,7 +98,10 @@ js.runAndWait(group);
 
 - Call `adopt()` before submitting or waiting on an external thread. Pair it with
   `emancipate()` before that thread leaves. Pool workers are already registered.
-  The default constructor uses the hardware thread count minus one, clamped to 1–31.
+  Automatic sizing follows Filament's CPU heuristic. With `__i386__` or
+  `__x86_64__`, it halves the reported hardware thread count, rounding up.
+  It then reserves one thread for the caller and clamps the worker count to fit.
+  Pass an explicit worker count to bypass CPU detection.
   The second argument reserves external slots (default 1, total capacity 32).
   Use `JobSystem::SINGLE_THREADED` for caller-only execution.
 - A system has 16,384 job slots. Check for `nullptr` on allocation failure.
@@ -104,8 +118,12 @@ js.runAndWait(group);
 - Callbacks and their moves must not throw. Each job has 48 bytes of inline storage.
   A range callback can use up to 24 bytes, including the data pointer for the pointer
   overload. Use references for larger captures and synchronize shared writes.
+- `emplaceJob<T>` constructs a callable in the slot. Use `createJob<T, &T::method>`
+  with an object pointer to call a member on a borrowed object, or pass the object
+  by value to store it in the slot. The member takes `(JobSystem&, Job*)`.
 - `parallel_for` passes a first index (or data pointer) and a **count**. The same
   const callable can run on several threads. The default splitter is `CountSplitter<16>`.
+  Custom splitters can provide `getChunkSize()` or `getChunkSize(count, threads)`.
   An empty range creates a no-op. Counts above 2^31 − 1 or ranges beyond 2^32 return
   `nullptr`. If helper allocation fails, remaining workers still cover the range.
 

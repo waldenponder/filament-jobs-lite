@@ -18,19 +18,28 @@
 
 #pragma once
 
+#include <fjl/detail/Allocator.h>
+#include <fjl/detail/Condition.h>
+#include <fjl/detail/Mutex.h>
+#include <fjl/detail/architecture.h>
+#include <fjl/detail/memalign.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cassert>
-#include <condition_variable>
+#include <vector>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <mutex>
 #include <new>
 #include <type_traits>
 #include <utility>
 
 namespace fjl {
+
+namespace detail {
+template<typename VALUE> class ThreadMap;
+}
 
 namespace jobs::details {
 template<typename F> struct ParallelForJobData;
@@ -44,7 +53,7 @@ public:
     using ThreadId = uint8_t;
     static constexpr ThreadId invalidThreadId = 0xff;
 
-    class alignas(64) Job {
+    class alignas(detail::CACHELINE_SIZE) Job {
     public:
         static constexpr size_t JOB_STORAGE_SIZE_BYTES = 48;
         Job(const Job&) = delete;
@@ -52,7 +61,8 @@ public:
 
     private:
         friend class JobSystem;
-        Job() = default;
+        template<typename, typename, typename, typename> friend class detail::Arena;
+        Job() noexcept {}
 
         // A null system requests destruction of a cancelled, unsubmitted job.
         std::byte storage[JOB_STORAGE_SIZE_BYTES];
@@ -80,19 +90,50 @@ public:
 
     template<typename T>
     [[nodiscard]] Job* createJob(Job* parent, T functor) noexcept {
+        return emplaceJob<T>(parent, std::move(functor));
+    }
+
+    template<typename T, typename... Args>
+    [[nodiscard]] Job* emplaceJob(Job* parent, Args&&... args) noexcept {
         return emplace<T>(parent, [](void* storage, JobSystem* js, Job* job) noexcept {
             T* const that = static_cast<T*>(storage);
             if (js) {
                 (*that)(*js, job);
             }
             that->~T();
-        }, std::move(functor));
+        }, std::forward<Args>(args)...);
+    }
+
+    template<typename T, void(T::*method)(JobSystem&, Job*)>
+    [[nodiscard]] Job* createJob(Job* parent, T* data) noexcept {
+        return createJob(parent, [data](JobSystem& js, Job* job) {
+            (data->*method)(js, job);
+        });
+    }
+
+    template<typename T, void(T::*method)(JobSystem&, Job*)>
+    [[nodiscard]] Job* createJob(Job* parent, T data) noexcept {
+        return emplaceJob<T, method>(parent, std::move(data));
+    }
+
+    template<typename T, void(T::*method)(JobSystem&, Job*), typename... Args>
+    [[nodiscard]] Job* emplaceJob(Job* parent, Args&&... args) noexcept {
+        return emplace<T>(parent, [](void* storage, JobSystem* js, Job* job) noexcept {
+            auto* const that = static_cast<T*>(storage);
+            if (js) {
+                (that->*method)(*js, job);
+            }
+            that->~T();
+        }, std::forward<Args>(args)...);
     }
 
     // Each successful creation must be submitted once or cancelled before submission.
     void cancel(Job*& job) noexcept;
     void run(Job*& job) noexcept;
     void run(Job*&& job) noexcept { run(job); }
+    // The id must belong to the calling thread (getThreadId inside a job).
+    void run(Job*& job, ThreadId id) noexcept;
+    void run(Job*&& job, ThreadId id) noexcept { run(job, id); }
     void runAndWait(Job*& job) noexcept;
     void runAndWait(Job*&& job) noexcept { runAndWait(job); }
 
@@ -101,6 +142,20 @@ public:
     [[nodiscard]] Job* runAndRetain(Job* job) noexcept;
     void release(Job*& job) noexcept;
     void waitAndRelease(Job*& job) noexcept;
+
+
+    // set the name of the current thread (on OSes that support it)
+    static void setThreadName(const char* threadName) noexcept;
+
+    enum class Priority {
+        NORMAL,
+        DISPLAY,
+        URGENT_DISPLAY,
+        BACKGROUND
+    };
+
+    static void setThreadPriority(Priority priority) noexcept;
+    static void setThreadAffinityById(size_t id) noexcept;
 
     size_t getThreadCount() const noexcept { return mThreadCount; }
     // High-water mark including external slots, even after emancipate().
@@ -135,9 +190,10 @@ private:
     }
 
     struct ThreadState;
-    static thread_local ThreadState* sCurrent;
-    ThreadState* findState() const noexcept;
-    using UniqueLock = std::unique_lock<std::mutex>;
+    using Mutex = detail::Mutex;
+    using Condition = detail::Condition;
+    using UniqueLock = detail::UniqueLock<Mutex>;
+    using LockGuard = detail::LockGuard<Mutex>;
     ThreadState& getState();
 
     void decRef(Job* job) noexcept;
@@ -171,22 +227,25 @@ private:
     static constexpr uint32_t SLEEPING_WAITER_MASK = 0x0000FFFF;
 
     // these have thread contention, keep them together
-    std::mutex mWaiterLock;
-    std::condition_variable mWorkCondition;
-    std::condition_variable mJobCondition;
+    Mutex mWaiterLock;
+    Condition mWorkCondition;
+    Condition mJobCondition;
 
     std::atomic<int32_t> mActiveJobs = { 0 };
     std::atomic<uint32_t> mSleepingCounts = { 0 };
 
-    // Free slots use their parent index as the next link.
-    std::mutex mPoolLock;
-    uint16_t mFreeHead = 0;
-    std::unique_ptr<Job[]> const mJobs;
-    std::unique_ptr<ThreadState[]> mThreadStates;
+    detail::Arena<detail::ThreadSafeObjectPoolAllocator<Job>, detail::LockingPolicy::NoLock> mJobPool;
+
+    template<typename T>
+    using aligned_vector = std::vector<T, detail::STLAlignedAllocator<T>>;
+
+    aligned_vector<ThreadState> mThreadStates;
     std::atomic<bool> mExitRequested{false};
+    std::atomic<uint32_t> mAdoptableSlotsMask{0};
     std::atomic<uint16_t> mActiveThreadCount{0};
+    Job* const mJobStorageBase;
     uint16_t mThreadCount = 0;
-    uint16_t mCapacity = 0;
+    std::unique_ptr<detail::ThreadMap<ThreadState*>> mThreadMap;
 };
 
 namespace jobs {
@@ -206,6 +265,37 @@ public:
 };
 
 namespace details {
+
+// Traits helper to extract the chunk size from a splitter.
+// Splitters must define getChunkSize() or getChunkSize(count, threadCount).
+template<typename S>
+struct SplitterTraits {
+    template<typename T>
+    static auto test_0(int) -> decltype(std::declval<T>().getChunkSize(), std::true_type{});
+    template<typename>
+    static auto test_0(...) -> std::false_type;
+
+    template<typename T>
+    static auto test_2(int) -> decltype(std::declval<T>().getChunkSize(uint32_t(), uint32_t()), std::true_type{});
+    template<typename>
+    static auto test_2(...) -> std::false_type;
+
+    static constexpr bool has_chunk_size_0 = decltype(test_0<S>(0))::value;
+    static constexpr bool has_chunk_size_2 = decltype(test_2<S>(0))::value;
+
+    static_assert(has_chunk_size_0 || has_chunk_size_2,
+            "Custom splitter must define getChunkSize() or getChunkSize(count, threadCount). "
+            "The old split() method is no longer supported.");
+
+    static size_t getChunkSize(const S& splitter, uint32_t const totalCount, uint32_t const threadCount) noexcept {
+        if constexpr (has_chunk_size_2) {
+            return std::max<size_t>(1, splitter.getChunkSize(totalCount, (std::max)(1u, threadCount)));
+        } else if constexpr (has_chunk_size_0) {
+            return std::max<size_t>(1, splitter.getChunkSize());
+        }
+    }
+};
+
 
 template<typename F>
 struct ParallelForJobData {
@@ -241,12 +331,13 @@ struct ParallelForJobData {
         uint32_t const total = activeWorkers.load(std::memory_order_relaxed);
         uint32_t const helperCount = total > 0 ? total - 1 : 0;
 
+        JobSystem::ThreadId const id = JobSystem::getThreadId(root);
+
         for (uint32_t i = 0; i < helperCount; ++i) {
-            auto* helper = js.createJob(root, [this](JobSystem& pool, JobSystem::Job* self) {
-                runHelper(pool, self);
-            });
-            if (helper) {
-                js.run(helper);
+            JobSystem::Job* helper =
+                    js.createJob<ParallelForJobData, &ParallelForJobData::runHelper>(root, this);
+            if (FJL_LIKELY(helper)) {
+                js.run(helper, id);
             } else {
                 // Failed to allocate a helper job; decrement active workers refcount.
                 finishWorker();
@@ -305,7 +396,7 @@ template<typename S, typename F>
         return nullptr;
     }
     uint32_t const threads = (std::max)(1u, uint32_t(js.getActiveThreadCount()));
-    size_t const requested = splitter.getChunkSize(count, threads);
+    size_t const requested = details::SplitterTraits<S>::getChunkSize(splitter, count, threads);
     uint32_t const chunkSize = uint32_t(std::clamp<size_t>(requested, 1, count));
     uint32_t const numChunks = ((count - 1) / chunkSize) + 1;
     return details::ParallelForJobData<F>::create(js, parent, start, count, chunkSize,

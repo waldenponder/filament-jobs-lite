@@ -19,71 +19,246 @@
 #include <fjl/JobSystem.h>
 #include "WorkStealingDequeue.h"
 
+#include "Allocator.inl"
+#include "ThreadMap.h"
+#include <fjl/detail/algorithm.h>
+
+#include <cstring>
 #include <exception>
-#include <random>
 #include <stdexcept>
+#include <string>
 #include <thread>
+
+#if defined(_WIN32)
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <windows.h>
+#else
+#    include <pthread.h>
+#endif
+
+#ifdef __ANDROID__
+#    include "linux/Mutex.inl"
+#    include "linux/Condition.inl"
+#    include <sys/time.h>
+#    include <sys/resource.h>
+#    include <unistd.h>
+#    ifndef ANDROID_PRIORITY_URGENT_DISPLAY
+#        define ANDROID_PRIORITY_URGENT_DISPLAY (-8)
+#    endif
+#    ifndef ANDROID_PRIORITY_DISPLAY
+#        define ANDROID_PRIORITY_DISPLAY (-4)
+#    endif
+#    ifndef ANDROID_PRIORITY_NORMAL
+#        define ANDROID_PRIORITY_NORMAL (0)
+#    endif
+#    ifndef ANDROID_PRIORITY_BACKGROUND
+#        define ANDROID_PRIORITY_BACKGROUND (10)
+#    endif
+#elif defined(__linux__)
+#    include <sched.h>
+#endif
 
 namespace fjl {
 
-struct alignas(64) JobSystem::ThreadState {
+void JobSystem::setThreadName(const char* threadName) noexcept {
+#if defined(__linux__)
+    constexpr size_t MAX_PTHREAD_NAME_LEN = 16;
+    char buf[MAX_PTHREAD_NAME_LEN];
+    strncpy(buf, threadName, MAX_PTHREAD_NAME_LEN - 1);
+    buf[MAX_PTHREAD_NAME_LEN - 1] = '\0';
+    pthread_setname_np(pthread_self(), buf);
+#elif defined(__APPLE__)
+    pthread_setname_np(threadName);
+#elif defined(_WIN32)
+    const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, threadName, -1, nullptr, 0);
+    if (size > 0) {
+        std::wstring u16name(static_cast<size_t>(size), L'\0');
+        if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, threadName, -1, u16name.data(), size)) {
+            SetThreadDescription(GetCurrentThread(), u16name.c_str());
+        }
+    }
+#else
+    (void)threadName;
+#endif
+}
+
+void JobSystem::setThreadPriority(Priority const priority) noexcept {
+#ifdef __ANDROID__
+    int androidPriority = 0;
+    switch (priority) {
+        case Priority::BACKGROUND:
+            androidPriority = ANDROID_PRIORITY_BACKGROUND;
+            break;
+        case Priority::NORMAL:
+            androidPriority = ANDROID_PRIORITY_NORMAL;
+            break;
+        case Priority::DISPLAY:
+            androidPriority = ANDROID_PRIORITY_DISPLAY;
+            break;
+        case Priority::URGENT_DISPLAY:
+            androidPriority = ANDROID_PRIORITY_URGENT_DISPLAY;
+            break;
+    }
+    (void)setpriority(PRIO_PROCESS, 0, androidPriority);
+#elif defined(__APPLE__)
+    qos_class_t qosClass = QOS_CLASS_DEFAULT;
+    switch (priority) {
+        case Priority::BACKGROUND:
+            qosClass = QOS_CLASS_BACKGROUND;
+            break;
+        case Priority::NORMAL:
+            qosClass = QOS_CLASS_DEFAULT;
+            break;
+        case Priority::DISPLAY:
+            qosClass = QOS_CLASS_USER_INTERACTIVE;
+            break;
+        case Priority::URGENT_DISPLAY:
+            qosClass = QOS_CLASS_USER_INTERACTIVE;
+            break;
+    }
+    (void)pthread_set_qos_class_self_np(qosClass, 0);
+#else
+    (void)priority;
+#endif
+}
+
+void JobSystem::setThreadAffinityById(size_t id) noexcept {
+#if defined(__linux__)
+    if (id < CPU_SETSIZE) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(id, &set);
+        sched_setaffinity(0, sizeof(set), &set);
+    }
+#else
+    (void)id;
+#endif
+}
+
+struct alignas(detail::CACHELINE_SIZE) JobSystem::ThreadState {
+    class default_random_engine {
+        static constexpr uint32_t m = 0x7fffffffu;
+        uint32_t mState; // must be 0 < seed < 0x7fffffff
+    public:
+        using result_type = uint32_t;
+
+        static constexpr result_type min() noexcept {
+            return 1;
+        }
+
+        static constexpr result_type max() noexcept {
+            return m - 1;
+        }
+
+        constexpr explicit default_random_engine(uint32_t const seed = 1u) noexcept
+                : mState(((seed % m) == 0u) ? 1u : seed % m) {
+        }
+
+        uint32_t operator()() noexcept {
+            return mState = uint32_t((uint64_t(mState) * 48271u) % m);
+        }
+    };
     // Keep nextJob next to the deque indices, isolated from owner-only fields.
     struct Shared {
         std::atomic<uint16_t> nextJob{0};
         detail::WorkStealingDequeue<uint16_t, MAX_JOB_COUNT> workQueue;
     } shared;
-    std::byte sharedPadding[64 - sizeof(Shared) % 64];
+    std::byte sharedPadding[detail::CACHELINE_SIZE - sizeof(Shared) % detail::CACHELINE_SIZE];
 
     struct Owner {
         JobSystem* js = nullptr;
-        ThreadState* previous = nullptr;
         std::thread thread;
-        std::minstd_rand rndGen;
-        bool adopted = false; // guarded by mWaiterLock
+        default_random_engine rndGen;
     } owner;
-    std::byte ownerPadding[64 - sizeof(Owner) % 64];
+    std::byte ownerPadding[detail::CACHELINE_SIZE - sizeof(Owner) % detail::CACHELINE_SIZE];
 };
 
-// Each thread can participate in multiple independent systems.
-thread_local JobSystem::ThreadState* JobSystem::sCurrent = nullptr;
+// malloc() doesn't guarantee Job's alignment, so the job pool gets alignof(Job) - 1 extra bytes
+// and always fits MAX_JOB_COUNT jobs.
+FJL_NOINLINE
+JobSystem::JobSystem(uint32_t const userThreadCount, uint32_t adoptableThreadsCount)
+    : mJobPool("JobSystem Job pool", MAX_JOB_COUNT * sizeof(Job) + alignof(Job) - 1),
+      mJobStorageBase(static_cast<Job *>(mJobPool.getAllocator().getBase()))
+{
 
-JobSystem::JobSystem(uint32_t workers, uint32_t external)
-        : mJobs(new Job[MAX_JOB_COUNT]) {
-    for (uint16_t i = 0; i < MAX_JOB_COUNT; ++i) {
-        mJobs[i].parent = i + 1;
-    }
-    mJobs[MAX_JOB_COUNT - 1].parent = NO_JOB;
+    unsigned int threadPoolCount = userThreadCount;
 
-    if (workers == SINGLE_THREADED) {
-        workers = 0;
-        external = 1;
-    } else {
-        external = std::clamp(external, 1u, MAX_THREADS - 1);
-        if (!workers) {
-            const auto hw = std::thread::hardware_concurrency();
-            workers = hw > 1 ? hw - 1 : 1;
+    if (userThreadCount != SINGLE_THREADED) {
+        if (threadPoolCount == 0) {
+            // Default value depends on hardware concurrency.
+            unsigned int hwThreads = std::thread::hardware_concurrency();
+            if constexpr (FJL_HAS_HYPER_THREADING) {
+                // For now we avoid using HT, this simplifies profiling.
+                // TODO: figure-out what to do with Hyper-threading
+                // since we assumed HT, always round-up to an even number of cores (to play it safe)
+                hwThreads = (hwThreads + 1) / 2;
+            }
+            // one of the thread will be the user thread
+            threadPoolCount = hwThreads > 1 ? hwThreads - 1 : 1;
         }
-        workers = (std::min)(workers, MAX_THREADS - external);
+        // Clamp adoptableThreadsCount so it does not exceed MAX_THREADS - 1, ensuring room
+        // for at least one pool worker thread.
+        if (adoptableThreadsCount >= MAX_THREADS) {
+            adoptableThreadsCount = MAX_THREADS - 1;
+        } else if (adoptableThreadsCount == 0) {
+            adoptableThreadsCount = 1;
+        }
+
+        // make sure we have at least one thread in the thread pool
+        threadPoolCount = std::max(1u, threadPoolCount);
+
+        // limit the pool such that threadPoolCount + adoptableThreadsCount <= MAX_THREADS
+        const uint32_t maxThreadPoolCount = MAX_THREADS - adoptableThreadsCount;
+        threadPoolCount = std::min(FJL_HAS_THREADING ? maxThreadPoolCount : 0u, threadPoolCount);
+    } else {
+        threadPoolCount = 0;
+        adoptableThreadsCount = 1;
     }
-    mThreadCount = uint16_t(workers);
-    mCapacity = uint16_t(workers + external);
+
+    mThreadStates = aligned_vector<ThreadState>(threadPoolCount + adoptableThreadsCount);
+    mThreadMap = std::make_unique<detail::ThreadMap<ThreadState*>>(threadPoolCount + adoptableThreadsCount);
+    mThreadCount = uint16_t(threadPoolCount);
     mActiveThreadCount.store(mThreadCount, std::memory_order_relaxed);
-    mThreadStates = std::make_unique<ThreadState[]>(mCapacity);
-    for (uint32_t i = 0; i < mCapacity; ++i) {
-        auto& state = mThreadStates[i];
-        state.owner.js = this;
-        state.owner.rndGen.seed(1337u + i);
+
+    uint32_t adoptableMask = 0;
+    for (uint32_t i = 0; i < adoptableThreadsCount; ++i) {
+        adoptableMask |= (1u << (threadPoolCount + i));
     }
-    uint32_t started = 0;
+    mAdoptableSlotsMask.store(adoptableMask, std::memory_order_relaxed);
+
+    static_assert(std::atomic<bool>::is_always_lock_free);
+    static_assert(std::atomic<uint32_t>::is_always_lock_free);
+
+    const size_t hardwareThreadCount = mThreadCount;
+    auto& states = mThreadStates;
+
+    for (size_t i = 0, n = states.size(); i < n; i++) {
+        // don't use std::random_device because it forces the use of std::string
+        constexpr uint32_t base_seed = 1337;
+        uint32_t seed = base_seed + static_cast<uint32_t>(i);
+        seed = (seed ^ 61) ^ (seed >> 16);
+        seed = seed + (seed << 3);
+        seed = seed ^ (seed >> 4);
+        seed = seed * 0x27d4eb2d;
+        seed = seed ^ (seed >> 15);
+
+        auto& state = states[i];
+        state.owner.rndGen = ThreadState::default_random_engine(seed);
+        state.owner.js = this;
+    }
+
+    size_t started = 0;
     try {
-        for (; started < workers; ++started) {
-            auto& state = mThreadStates[started];
+        for (; started < hardwareThreadCount; ++started) {
+            auto& state = states[started];
             state.owner.thread = std::thread(&JobSystem::loop, this, &state);
         }
     } catch (...) {
         requestExit();
         while (started) {
-            mThreadStates[--started].owner.thread.join();
+            states[--started].owner.thread.join();
         }
         throw;
     }
@@ -96,7 +271,7 @@ JobSystem::~JobSystem() {
         adopt();
         while (execute(getState())) {}
     }
-    if (findState()) {
+    if (mThreadMap->get()) {
         emancipate();
     }
     requestExit();
@@ -105,78 +280,72 @@ JobSystem::~JobSystem() {
     }
 }
 
-JobSystem::ThreadState* JobSystem::findState() const noexcept {
-    for (auto* state = sCurrent; state; state = state->owner.previous) {
-        if (state->owner.js == this) {
-            return state;
-        }
-    }
-    return nullptr;
-}
-
 JobSystem::ThreadState& JobSystem::getState() {
-    auto* state = findState();
-    if (!state) {
+    auto* const state = mThreadMap->get();
+    if (FJL_UNLIKELY(!state)) {
         throw std::logic_error("Call JobSystem::adopt() before submitting or waiting");
     }
     return *state;
 }
 
 void JobSystem::adopt() {
-    if (findState()) {
+    ThreadState const* const state = mThreadMap->get();
+    if (state) {
+        // we're already part of a JobSystem, do nothing.
+        assert(this == state->owner.js);
         return;
     }
-    std::lock_guard<std::mutex> lock(mWaiterLock);
-    for (uint16_t i = mThreadCount; i < mCapacity; ++i) {
-        auto& state = mThreadStates[i];
-        if (!state.owner.adopted) {
-            state.owner.adopted = true;
-            state.owner.previous = sCurrent;
-            sCurrent = &state;
-            if (i >= mActiveThreadCount.load(std::memory_order_relaxed)) {
-                mActiveThreadCount.store(uint16_t(i + 1), std::memory_order_relaxed);
-            }
-            return;
+
+    uint32_t mask = mAdoptableSlotsMask.load(std::memory_order_relaxed);
+    uint32_t bit = 0;
+    do {
+        if (FJL_UNLIKELY(!mask)) {
+            throw std::logic_error("No external JobSystem slots available");
         }
-    }
-    throw std::logic_error("No external JobSystem slots available");
+        bit = 1u << detail::ctz(mask);
+    } while (!mAdoptableSlotsMask.compare_exchange_weak(mask, mask & ~bit,
+            std::memory_order_acquire, std::memory_order_relaxed));
+
+    size_t const index = detail::ctz(bit);
+    assert(index < mThreadStates.size());
+
+    uint16_t const targetCount = uint16_t(index + 1);
+    uint16_t current = mActiveThreadCount.load(std::memory_order_relaxed);
+    while (targetCount > current && !mActiveThreadCount.compare_exchange_weak(current, targetCount,
+            std::memory_order_relaxed, std::memory_order_relaxed)) {}
+
+    // all threads adopted by the JobSystem need to run at the same priority
+    setThreadPriority(Priority::DISPLAY);
+
+    mThreadMap->set(uint32_t(index), &mThreadStates[index]);
 }
 
 void JobSystem::emancipate() {
-    auto& state = getState();
-    std::lock_guard<std::mutex> lock(mWaiterLock);
-    if (!state.owner.adopted) {
+    ThreadState const* const state = mThreadMap->get();
+    if (!state || state->owner.js != this) {
+        throw std::logic_error("This thread has not been adopted");
+    }
+    size_t const index = size_t(state - mThreadStates.data());
+    if (index < mThreadCount) {
         throw std::logic_error("A worker cannot leave its own pool");
     }
-    auto** link = &sCurrent;
-    while (*link != &state) {
-        link = &(*link)->owner.previous;
-    }
-    *link = state.owner.previous;
-    state.owner.adopted = false;
-    // Keep this queue visible to thieves even if it no longer has an owner.
+    mThreadMap->erase();
+    mAdoptableSlotsMask.fetch_or(1u << index, std::memory_order_release);
 }
 
 JobSystem::Job* JobSystem::createJob(Job* parent) noexcept {
-    Job* job;
-    {
-        std::lock_guard<std::mutex> lock(mPoolLock);
-        if (mFreeHead == NO_JOB) {
-            return nullptr;
-        }
-        job = &mJobs[mFreeHead];
-        mFreeHead = job->parent;
+    Job* const job = mJobPool.make<Job>();
+    if (FJL_UNLIKELY(!job)) {
+        return nullptr;
     }
-    job->refCount.store(1, std::memory_order_relaxed);
-    job->runningJobCount.store(1, std::memory_order_relaxed);
     job->function = nullptr;
     job->parent = NO_JOB;
     if (parent) {
-        assert(parent >= mJobs.get() && parent < mJobs.get() + MAX_JOB_COUNT);
+        assert(parent >= mJobStorageBase && parent < mJobStorageBase + MAX_JOB_COUNT);
         [[maybe_unused]] auto const before =
                 parent->runningJobCount.fetch_add(1, std::memory_order_relaxed);
         assert((before & JOB_COUNT_MASK) > 0);
-        job->parent = uint16_t(parent - mJobs.get());
+        job->parent = uint16_t(parent - mJobStorageBase);
     }
     return job;
 }
@@ -195,15 +364,13 @@ void JobSystem::decRef(Job* job) noexcept {
     auto const refs = job->refCount.fetch_sub(1, std::memory_order_acq_rel);
     assert(refs > 0);
     if (refs == 1) {
-        std::lock_guard<std::mutex> lock(mPoolLock);
-        job->parent = mFreeHead;
-        mFreeHead = uint16_t(job - mJobs.get());
+        mJobPool.destroy(job);
     }
 }
 
 void JobSystem::requestExit() noexcept {
     mExitRequested.store(true);
-    std::lock_guard<std::mutex> const lock(mWaiterLock);
+    LockGuard const lock(mWaiterLock);
     mWorkCondition.notify_all();
     mJobCondition.notify_all();
 }
@@ -293,17 +460,17 @@ void JobSystem::wakeOne() noexcept {
 }
 
 void JobSystem::put(ThreadState& state, Job const* job) noexcept {
-    if (!job) {
+    if (FJL_UNLIKELY(!job)) {
         return;
     }
 
-    assert(job >= mJobs.get() && job < mJobs.get() + MAX_JOB_COUNT);
+    assert(job >= mJobStorageBase && job < mJobStorageBase + MAX_JOB_COUNT);
 
-    uint16_t const index = uint16_t(job - mJobs.get() + 1);
+    uint16_t const index = uint16_t(job - mJobStorageBase + 1);
 
     // Try to put into the fast 1-slot nextJob cache
     uint16_t const prev = state.shared.nextJob.exchange(index, std::memory_order_release);
-    if (prev != 0) {
+    if (FJL_UNLIKELY(prev != 0)) {
         // If nextJob was already occupied, push the older job into the workQueue
         state.shared.workQueue.push(prev);
     }
@@ -316,7 +483,7 @@ void JobSystem::put(ThreadState& state, Job const* job) noexcept {
     // and invoke wakeOne(), preventing lost wakeups without acquiring mWaiterLock.
     mActiveJobs.fetch_add(1, std::memory_order_seq_cst);
 
-    if (mSleepingCounts.load(std::memory_order_seq_cst) > 0) {
+    if (FJL_UNLIKELY(mSleepingCounts.load(std::memory_order_seq_cst) > 0)) {
         wakeOne();
     }
 }
@@ -324,9 +491,9 @@ void JobSystem::put(ThreadState& state, Job const* job) noexcept {
 JobSystem::Job* JobSystem::pop(ThreadState& state) noexcept {
     // 1. First check our 1-slot nextJob continuation bypass
     uint16_t const nextIdx = state.shared.nextJob.exchange(0, std::memory_order_acquire);
-    if (nextIdx != 0) {
+    if (FJL_LIKELY(nextIdx != 0)) {
         mActiveJobs.fetch_sub(1, std::memory_order_relaxed);
-        return &mJobs.get()[nextIdx - 1];
+        return &mJobStorageBase[nextIdx - 1];
     }
 
     // 2. Fall back to popping from our workQueue
@@ -337,8 +504,8 @@ JobSystem::Job* JobSystem::pop(ThreadState& state) noexcept {
     // decremented mActiveJobs.
     size_t const index = state.shared.workQueue.pop();
     assert(index <= MAX_JOB_COUNT);
-    Job* const job = !index ? nullptr : &mJobs.get()[index - 1];
-    if (job) {
+    Job* const job = !index ? nullptr : &mJobStorageBase[index - 1];
+    if (FJL_LIKELY(job)) {
         mActiveJobs.fetch_sub(1, std::memory_order_relaxed);
     }
     return job;
@@ -349,7 +516,7 @@ JobSystem::Job* JobSystem::stealFrom(ThreadState& victim) noexcept {
     size_t const index = victim.shared.workQueue.steal();
     if (index != 0) {
         assert(index <= MAX_JOB_COUNT);
-        return &mJobs.get()[index - 1];
+        return &mJobStorageBase[index - 1];
     }
 
     // 2. If workQueue is empty, try to steal victim's nextJob
@@ -357,7 +524,7 @@ JobSystem::Job* JobSystem::stealFrom(ThreadState& victim) noexcept {
     if (victimNext != 0) {
         if (victim.shared.nextJob.compare_exchange_strong(victimNext, 0,
                 std::memory_order_acquire, std::memory_order_relaxed)) {
-            return &mJobs.get()[victimNext - 1];
+            return &mJobStorageBase[victimNext - 1];
         }
     }
 
@@ -377,7 +544,7 @@ inline JobSystem::ThreadState* JobSystem::getStateToStealFrom(ThreadState& state
             // ACM Transactions on Modeling and Computer Simulation): avoids expensive hardware
             // integer division (%) by scaling the 31-bit random integer as a fixed-point fraction.
             uint16_t const index = uint16_t((uint64_t(state.owner.rndGen()) * threadCount) >> 31);
-            assert(index < mCapacity);
+            assert(index < threadStates.size());
             stateToStealFrom = &threadStates[index];
             // don't steal from our own queue
         } while (stateToStealFrom == &state);
@@ -388,7 +555,7 @@ inline JobSystem::ThreadState* JobSystem::getStateToStealFrom(ThreadState& state
 JobSystem::Job* JobSystem::steal(ThreadState& state) noexcept {
 
     // Fast check: if no jobs are active, avoid attempting to steal or touch atomics.
-    if (!hasActiveJobs()) {
+    if (FJL_UNLIKELY(!hasActiveJobs())) {
         return nullptr;
     }
 
@@ -396,12 +563,12 @@ JobSystem::Job* JobSystem::steal(ThreadState& state) noexcept {
     // If preempted while stealing or executing, mActiveJobs is already decremented,
     // allowing other threads to sleep rather than spin (preventing priority inversions).
     int32_t const prevActiveJobs = mActiveJobs.fetch_sub(1, std::memory_order_acquire);
-    if (prevActiveJobs <= 0) {
+    if (FJL_UNLIKELY(prevActiveJobs <= 0)) {
         // Another thread took the last available job; restore count and exit immediately.
         // Use seq_cst and wakeOne() in case a concurrent put() published work while
         // we were negative, restoring mActiveJobs to > 0.
         mActiveJobs.fetch_add(1, std::memory_order_seq_cst);
-        if (mSleepingCounts.load(std::memory_order_seq_cst) > 0) {
+        if (FJL_UNLIKELY(mSleepingCounts.load(std::memory_order_seq_cst) > 0)) {
             wakeOne();
         }
         return nullptr;
@@ -428,7 +595,7 @@ JobSystem::Job* JobSystem::steal(ThreadState& state) noexcept {
         attempts++;
     } while (!job && attempts < activeThreads);
 
-    if (!job) {
+    if (FJL_UNLIKELY(!job)) {
         // If we couldn't find a job (e.g. consumed concurrently or missed by bounded probe),
         // restore the active job count.
         // Sequentially consistent store-load pairing (Dekker pattern):
@@ -437,7 +604,7 @@ JobSystem::Job* JobSystem::steal(ThreadState& state) noexcept {
         // decrement window (when mActiveJobs was temporarily <= 0) and went to sleep, failing to
         // wake them here would orphan the active job in its queue, causing a lost-wakeup deadlock.
         mActiveJobs.fetch_add(1, std::memory_order_seq_cst);
-        if (mSleepingCounts.load(std::memory_order_seq_cst) > 0) {
+        if (FJL_UNLIKELY(mSleepingCounts.load(std::memory_order_seq_cst) > 0)) {
             wakeOne();
         }
     }
@@ -449,14 +616,19 @@ bool JobSystem::execute(ThreadState& state) noexcept {
 
     Job* job = pop(state);
 
-    if (!job) {
+    // It is beneficial for some benchmarks to poll on steal() for a bit, because going back to
+    // sleep and waking up is pretty expensive. However, it is unclear it helps in practice with
+    // larger jobs or when parallel_for is used.
+    constexpr size_t STEAL_TRY_COUNT = 1;
+    for (size_t i = 0; FJL_UNLIKELY(!job && i < STEAL_TRY_COUNT); i++) {
+        // our queue is empty, try to steal a job
         job = steal(state);
     }
 
-    if (job) {
+    if (FJL_LIKELY(job)) {
         assert((job->runningJobCount.load(std::memory_order_relaxed) & JOB_COUNT_MASK) >= 1);
-        if (job->function) {
-            job->id = ThreadId(&state - mThreadStates.get());
+        if (FJL_LIKELY(job->function)) {
+            job->id = ThreadId(&state - mThreadStates.data());
             job->function(job->storage, this, job);
             job->id = invalidThreadId;
         }
@@ -466,7 +638,13 @@ bool JobSystem::execute(ThreadState& state) noexcept {
 }
 
 void JobSystem::loop(ThreadState* state) {
-    sCurrent = state;
+    setThreadName("JobSystem::loop");
+    setThreadPriority(Priority::DISPLAY);
+
+    // record our work queue
+    size_t const index = size_t(state - mThreadStates.data());
+    mThreadMap->set(uint32_t(index), state);
+
     for (;;) {
         if (!execute(*state)) {
             UniqueLock lock(mWaiterLock);
@@ -480,9 +658,10 @@ void JobSystem::loop(ThreadState* state) {
             }
         }
     }
-    sCurrent = nullptr;
+    mThreadMap->eraseAt(uint32_t(index));
 }
 
+FJL_NOINLINE
 void JobSystem::finish(Job* job) noexcept {
 
     if (!job) {
@@ -492,7 +671,7 @@ void JobSystem::finish(Job* job) noexcept {
     bool notify = false;
 
     // terminate this job and notify its parent
-    Job* const storage = mJobs.get();
+    Job* const storage = mJobStorageBase;
     do {
         // std::memory_order_release here is needed to synchronize with JobSystem::wait()
         // which needs to "see" all changes that happened before the job terminated.
@@ -546,6 +725,22 @@ void JobSystem::run(Job*& job) noexcept {
     }
 
     ThreadState& state(getState());
+
+    put(state, job);
+
+    // after run() returns, the job is virtually invalid (it'll die on its own)
+    job = nullptr;
+}
+
+void JobSystem::run(Job*& job, uint8_t const id) noexcept {
+
+    if (FJL_UNLIKELY(!job)) {
+        return;
+    }
+
+    assert(id < mThreadStates.size());
+    ThreadState& state = mThreadStates[id];
+    assert(&state == &getState());
 
     put(state, job);
 

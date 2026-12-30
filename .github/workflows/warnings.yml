@@ -36,19 +36,19 @@ jobs:
         if: runner.os == 'Windows'
         run: >-
           cmake -S . -B build -G "Visual Studio 17 2022" -A x64
-          -DCMAKE_CXX_STANDARD=17 -DCMAKE_CXX_EXTENSIONS=OFF
+          -DCMAKE_CXX_STANDARD=17 -DCMAKE_CXX_EXTENSIONS=OFF -DBUILD_SHARED_LIBS=ON
           "-DCMAKE_CXX_FLAGS=/EHsc /W4 /WX /permissive-"
       - name: Configure Linux
         if: runner.os == 'Linux'
         run: >-
           cmake -S . -B build -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
           -DCMAKE_BUILD_TYPE=${{ matrix.config }}
-          -DCMAKE_CXX_STANDARD=17 -DCMAKE_CXX_EXTENSIONS=OFF
+          -DCMAKE_CXX_STANDARD=17 -DCMAKE_CXX_EXTENSIONS=OFF -DBUILD_SHARED_LIBS=ON
           "-DCMAKE_CXX_FLAGS=-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Werror"
       - name: Compile source, example and tests
         run: cmake --build build --config ${{ matrix.config }} --parallel 2 --verbose
       - name: Run tests
-        run: ctest --test-dir build -C ${{ matrix.config }} --output-on-failure --no-tests=error
+        run: ctest --test-dir build -C ${{ matrix.config }} --repeat until-fail:5 --output-on-failure --no-tests=error
       - name: Run example on Windows
         if: runner.os == 'Windows'
         run: ./build/${{ matrix.config }}/fjl_example.exe

@@ -1,11 +1,13 @@
 #include <fjl/JobSystem.h>
 
 #include <atomic>
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <future>
 #include <iostream>
 #include <memory>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -193,6 +195,90 @@ void concurrentTrees() {
     CHECK(completed == 4 * 100 * 32);
 }
 
+// Force every concurrent allocation through the recycled list rather than the bump pointer.
+void recycledSlots() {
+    JobSystem js(2, 4);
+    std::vector<Job*> held(JobSystem::MAX_JOB_COUNT);
+    for (auto& job : held) {
+        job = js.createJob();
+        CHECK(job && uintptr_t(job) % alignof(Job) == 0);
+    }
+    CHECK(!js.createJob());
+    std::array<Job*, 4> slots{};
+    std::array<std::atomic<bool>, 4> busy{};
+    for (size_t i = 0; i < slots.size(); ++i) {
+        slots[i] = held[i];
+        busy[i].store(false);
+        js.cancel(held[i]);
+    }
+    std::atomic<int> ready{0};
+    auto churn = [&] {
+        js.adopt();
+        ++ready;
+        while (ready.load() < 4) std::this_thread::yield();
+        for (int n = 0; n < 10000; ++n) {
+            auto* job = js.createJob();
+            CHECK(job);
+            size_t i = 0;
+            while (i < slots.size() && slots[i] != job) ++i;
+            CHECK(i < slots.size() && !busy[i].exchange(true));
+            if ((n & 63) == 0) std::this_thread::yield();
+            CHECK(busy[i].exchange(false));
+            js.cancel(job);
+        }
+        js.emancipate();
+    };
+    std::thread a(churn), b(churn), c(churn);
+    churn();
+    a.join();
+    b.join();
+    c.join();
+    for (size_t i = 0; i < slots.size(); ++i) {
+        held[i] = js.createJob();
+        CHECK(held[i]);
+    }
+    CHECK(!js.createJob());
+    for (auto& job : held) js.cancel(job);
+}
+
+void registrationAndDispatch() {
+    JobSystem first(1), second(1);
+    first.adopt();
+    second.adopt();
+    first.adopt(); // Idempotent even while registered with another pool.
+    std::thread other([&] {
+        try {
+            first.adopt();
+            CHECK(false);
+        } catch (const std::logic_error&) {
+            // The single external slot is occupied.
+        }
+    });
+    other.join();
+    struct Counter {
+        explicit Counter(int& out) : value(out) {}
+        void add(JobSystem&, Job*) { ++value; }
+        int& value;
+    };
+    int result = 0;
+    Counter counter(result);
+    first.runAndWait(first.createJob<Counter, &Counter::add>(nullptr, &counter));
+    first.emancipate();
+    second.runAndWait(second.emplaceJob<Counter, &Counter::add>(nullptr, result));
+    CHECK(result == 2);
+    struct Fixed {
+        size_t getChunkSize() const { return 3; }
+    };
+    std::atomic<int> chunks{0};
+    second.runAndWait(parallel_for(second, nullptr, 0u, 10u,
+            [&](uint32_t start, uint32_t count) {
+                CHECK(start % 3 == 0 && count == (start == 9 ? 1u : 3u));
+                ++chunks;
+            }, Fixed{}));
+    CHECK(chunks == 4);
+    second.emancipate();
+}
+
 void drain(uint32_t workers) {
     std::atomic<int> hits{0};
     {
@@ -215,6 +301,8 @@ int main() {
     exhaustion();
     stealingAndWaiters();
     concurrentTrees();
+    recycledSlots();
+    registrationAndDispatch();
     drain(JobSystem::SINGLE_THREADED);
     drain(3);
     std::cout << "All job system checks passed\n";
