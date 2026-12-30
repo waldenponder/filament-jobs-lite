@@ -21,6 +21,7 @@
 #include <utils/Allocator.h>
 #include <utils/Condition.h>
 #include <utils/Mutex.h>
+#include <utils/Slice.h>
 #include <utils/WorkStealingDequeue.h>
 #include <utils/architecture.h>
 #include <utils/memalign.h>
@@ -30,6 +31,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <new>
 #include <thread>
@@ -57,26 +59,36 @@ public:
     using ThreadId = uint8_t;
     static constexpr ThreadId invalidThreadId = 0xff;
 
+    class Job;
+    using JobFunc = void(*)(void*, JobSystem&, Job*);
+
     class alignas(detail::CACHELINE_SIZE) Job {
     public:
-        static constexpr size_t JOB_STORAGE_SIZE_BYTES = 48;
+        static constexpr size_t JOB_STORAGE_SIZE_BYTES =
+                sizeof(std::function<void()>) > 48 ? sizeof(std::function<void()>) : 48;
+        static constexpr size_t JOB_STORAGE_SIZE_WORDS =
+                (JOB_STORAGE_SIZE_BYTES + sizeof(void*) - 1) / sizeof(void*);
+        Job() noexcept {}
         Job(const Job&) = delete;
+        Job(Job&&) = delete;
         Job& operator=(const Job&) = delete;
 
     private:
         friend class JobSystem;
-        template<typename, typename, typename, typename> friend class detail::Arena;
-        Job() noexcept {}
-
-        // A null system requests destruction of a cancelled, unsubmitted job.
-        unsigned char storage[JOB_STORAGE_SIZE_BYTES];
-        void (*function)(void*, JobSystem*, Job*);
+        // Keep storage first for alignment. Explicitly account for cache-line
+        // padding when std::function needs more than 48 bytes (MSVC x64).
+        static constexpr size_t METADATA_BYTES = sizeof(JobFunc) + 8;
+        static constexpr size_t LINES = (JOB_STORAGE_SIZE_BYTES + METADATA_BYTES
+                + detail::CACHELINE_SIZE - 1) / detail::CACHELINE_SIZE;
+        unsigned char storage[LINES * detail::CACHELINE_SIZE - METADATA_BYTES];
+        JobFunc function;
         uint16_t parent;
         ThreadId id = invalidThreadId;
         std::atomic<uint8_t> refCount{1};
         std::atomic<uint32_t> runningJobCount{1};
     };
-    static_assert(sizeof(Job) == 64, "A job must fit in one cache line");
+    static_assert(Job::JOB_STORAGE_SIZE_BYTES > 48 || sizeof(Job) == 64,
+            "A job with 48 bytes of storage must fit in one cache line");
 
     // 0 selects a worker count automatically. External callers must adopt().
     explicit JobSystem(uint32_t userThreadCount = 0, uint32_t adoptableThreadsCount = 1);
@@ -87,10 +99,34 @@ public:
     void adopt();
     void emancipate();
 
+    // A null parent selects the system-wide root. Set it before creating children.
+    Job* setRootJob(Job* job) noexcept {
+        mRootJob.store(job, std::memory_order_release);
+        return job;
+    }
+    [[deprecated("Use setRootJob instead")]]
+    Job* setMasterJob(Job* job) noexcept { return setRootJob(job); }
+
+    // Raw callbacks own the lifetime of their payload. Cancellation skips them.
+    FJL_NODISCARD Job* create(Job* parent, JobFunc func) noexcept;
+
+    template<typename T, typename... Args>
+    FJL_NODISCARD Job* emplaceJobRaw(Job* parent, JobFunc func, Args&&... args) noexcept {
+        static_assert(sizeof(T) <= Job::JOB_STORAGE_SIZE_BYTES, "Job payload too large");
+        static_assert(alignof(T) <= alignof(Job), "Job payload requires stricter alignment");
+        Job* const job = create(parent, func);
+        if (job) {
+            ::new (static_cast<void*>(job->storage)) T(std::forward<Args>(args)...);
+        }
+        return job;
+    }
+
     // Create a group, or a callback taking (JobSystem&, Job*). The parent
     // completes only after its own callback and all descendants have finished.
     // Creation returns nullptr if all MAX_JOB_COUNT slots are in use.
-    FJL_NODISCARD Job* createJob(Job* parent = nullptr) noexcept;
+    FJL_NODISCARD Job* createJob(Job* parent = nullptr) noexcept {
+        return create(parent, nullptr);
+    }
 
     template<typename T>
     FJL_NODISCARD Job* createJob(Job* parent, T functor) noexcept {
@@ -99,10 +135,10 @@ public:
 
     template<typename T, typename... Args>
     FJL_NODISCARD Job* emplaceJob(Job* parent, Args&&... args) noexcept {
-        return emplace<T>(parent, [](void* storage, JobSystem* js, Job* job) noexcept {
+        return emplace<T>(parent, [](void* storage, JobSystem& js, Job* job) noexcept {
             T* const that = static_cast<T*>(storage);
-            if (js) {
-                (*that)(*js, job);
+            if (job) {
+                (*that)(js, job);
             }
             that->~T();
         }, std::forward<Args>(args)...);
@@ -122,10 +158,10 @@ public:
 
     template<typename T, void(T::*method)(JobSystem&, Job*), typename... Args>
     FJL_NODISCARD Job* emplaceJob(Job* parent, Args&&... args) noexcept {
-        return emplace<T>(parent, [](void* storage, JobSystem* js, Job* job) noexcept {
+        return emplace<T>(parent, [](void* storage, JobSystem& js, Job* job) noexcept {
             auto* const that = static_cast<T*>(storage);
-            if (js) {
-                (that->*method)(*js, job);
+            if (job) {
+                (that->*method)(js, job);
             }
             that->~T();
         }, std::forward<Args>(args)...);
@@ -145,6 +181,7 @@ public:
     FJL_NODISCARD static Job* retain(Job* job) noexcept;
     FJL_NODISCARD Job* runAndRetain(Job* job) noexcept;
     void release(Job*& job) noexcept;
+    void release(Job*&& job) noexcept { release(job); }
     void waitAndRelease(Job*& job) noexcept;
 
 
@@ -168,28 +205,25 @@ public:
     }
     static ThreadId getThreadId(Job const* job) noexcept {
         assert(job && job->id != invalidThreadId);
-        return job->id;
+        return job ? job->id : invalidThreadId;
     }
 
 private:
     // Low bits count unfinished jobs, high bits count sleeping waiters.
     static constexpr uint32_t WAITER_COUNT_SHIFT = 24;
     static constexpr uint32_t JOB_COUNT_MASK = (1u << WAITER_COUNT_SHIFT) - 1;
-    static constexpr uint16_t NO_JOB = UINT16_MAX;
+    // The high bit marks typed callbacks that accept a null Job* for cleanup.
+    static constexpr uint16_t MANAGED = 0x8000;
+    static constexpr uint16_t NO_JOB = 0x7fff;
     static_assert(MAX_JOB_COUNT < NO_JOB && MAX_JOB_COUNT <= JOB_COUNT_MASK,
             "Job indices and unfinished counts must fit in their fields");
 
     template<typename F> friend struct jobs::details::ParallelForJobData;
-    using JobFunc = void(*)(void*, JobSystem*, Job*);
     template<typename T, typename... Args>
     Job* emplace(Job* parent, JobFunc func, Args&&... args) noexcept {
-        static_assert(sizeof(T) <= Job::JOB_STORAGE_SIZE_BYTES,
-                "Job too large. Capture large objects by reference.");
-        static_assert(alignof(T) <= alignof(Job), "Job capture requires stricter alignment");
-        Job* const job = createJob(parent);
+        Job* const job = emplaceJobRaw<T>(parent, func, std::forward<Args>(args)...);
         if (job) {
-            ::new (static_cast<void*>(job->storage)) T(std::forward<Args>(args)...);
-            job->function = func;
+            job->parent |= MANAGED;
         }
         return job;
     }
@@ -239,6 +273,7 @@ private:
     ThreadState& getState();
 
     void decRef(Job* job) noexcept;
+    void clearRoot(Job* job) noexcept;
 
     ThreadState* getStateToStealFrom(ThreadState& state) noexcept;
     static bool hasJobCompleted(Job const* job) noexcept;
@@ -287,10 +322,40 @@ private:
     std::atomic<uint16_t> mActiveThreadCount{0};
     Job* const mJobStorageBase;
     uint16_t mThreadCount = 0;
+    std::atomic<Job*> mRootJob{nullptr};
     std::unique_ptr<detail::ThreadMap<ThreadState*>> mThreadMap;
 };
 
 namespace jobs {
+
+namespace details {
+
+struct BoundJob {
+    explicit BoundJob(std::function<void()> callback) noexcept : function(std::move(callback)) {}
+    void operator()(JobSystem&, JobSystem::Job*) noexcept { function(); }
+    std::function<void()> function;
+};
+
+} // namespace details
+
+// Filament's convenience overloads bind the supplied arguments only. The bound
+// callable must be copyable and may allocate, unlike an inline js.createJob().
+template<typename Callable, typename... Args>
+FJL_NODISCARD JobSystem::Job* createJob(JobSystem& js, JobSystem::Job* parent,
+        Callable&& func, Args&&... args) noexcept {
+    return js.emplaceJob<details::BoundJob>(parent,
+            std::bind(std::forward<Callable>(func), std::forward<Args>(args)...));
+}
+
+template<typename Callable, typename T, typename... Args,
+        typename = std::enable_if_t<
+                std::is_member_function_pointer<std::remove_reference_t<Callable>>::value>>
+FJL_NODISCARD JobSystem::Job* createJob(JobSystem& js, JobSystem::Job* parent,
+        Callable&& func, T&& object, Args&&... args) noexcept {
+    return js.emplaceJob<details::BoundJob>(parent,
+            std::bind(std::forward<Callable>(func), std::forward<T>(object),
+                    std::forward<Args>(args)...));
+}
 
 // Split the range into at most 2^MAX_SPLITS chunks of at least COUNT items
 // (except the tail). A custom policy can supply getChunkSize(count, threads).
@@ -428,10 +493,10 @@ struct ParallelForJobData {
     static JobSystem::Job* create(JobSystem& js, JobSystem::Job* parent, uint32_t start,
             uint32_t count, uint32_t chunkSize, uint32_t workers, F functor) noexcept {
         return js.emplace<ParallelForJobData>(parent,
-                [](void* storage, JobSystem* pool, JobSystem::Job* root) noexcept {
+                [](void* storage, JobSystem& pool, JobSystem::Job* root) noexcept {
                     auto* data = static_cast<ParallelForJobData*>(storage);
-                    if (pool) {
-                        data->runRoot(*pool, root);
+                    if (root) {
+                        data->runRoot(pool, root);
                     } else {
                         data->~ParallelForJobData();
                     }
@@ -459,7 +524,8 @@ FJL_NODISCARD JobSystem::Job* parallel_for(JobSystem& js, JobSystem::Job* parent
     if (count > 0x7fffffffu || uint64_t(start) + count > 0x100000000ull) {
         return nullptr;
     }
-    uint32_t const threads = (std::max)(1u, uint32_t(js.getActiveThreadCount()));
+    uint32_t const threads = js.getThreadCount() == 0 ? 1u :
+            (std::max)(uint32_t(js.getThreadCount()), uint32_t(js.getActiveThreadCount()));
     size_t const requested = details::SplitterTraits<S>::getChunkSize(splitter, count, threads);
     uint32_t const chunkSize = uint32_t(std::min<size_t>(requested, count));
     uint32_t const numChunks = ((count - 1) / chunkSize) + 1;
@@ -489,6 +555,22 @@ template<typename T, typename F>
 FJL_NODISCARD JobSystem::Job* parallel_for(JobSystem& js, JobSystem::Job* parent,
         T* const data, uint32_t const count, F functor) noexcept {
     return parallel_for(js, parent, data, count, std::move(functor), CountSplitter<16>{});
+}
+
+template<typename T, typename S, typename F>
+FJL_NODISCARD JobSystem::Job* parallel_for(JobSystem& js, JobSystem::Job* parent,
+        Slice<T> slice, F functor, const S& splitter) noexcept {
+    if (slice.size() > 0x7fffffffu) {
+        return nullptr;
+    }
+    return parallel_for(js, parent, slice.data(), uint32_t(slice.size()),
+            std::move(functor), splitter);
+}
+
+template<typename T, typename F>
+FJL_NODISCARD JobSystem::Job* parallel_for(JobSystem& js, JobSystem::Job* parent,
+        Slice<T> slice, F functor) noexcept {
+    return parallel_for(js, parent, slice, std::move(functor), CountSplitter<16>{});
 }
 
 } // namespace jobs

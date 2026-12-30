@@ -68,6 +68,7 @@ constexpr uint32_t JobSystem::MAX_THREADS;
 constexpr uint32_t JobSystem::SINGLE_THREADED;
 constexpr JobSystem::ThreadId JobSystem::invalidThreadId;
 constexpr size_t JobSystem::Job::JOB_STORAGE_SIZE_BYTES;
+constexpr size_t JobSystem::Job::JOB_STORAGE_SIZE_WORDS;
 #endif
 
 void JobSystem::setThreadName(const char* threadName) noexcept {
@@ -302,12 +303,15 @@ void JobSystem::emancipate() {
     mAdoptableSlotsMask.fetch_or(1u << index, std::memory_order_release);
 }
 
-JobSystem::Job* JobSystem::createJob(Job* parent) noexcept {
+JobSystem::Job* JobSystem::create(Job* parent, JobFunc func) noexcept {
+    if (!parent) {
+        parent = mRootJob.load(std::memory_order_acquire);
+    }
     Job* const job = mJobPool.make<Job>();
     if (FJL_UNLIKELY(!job)) {
         return nullptr;
     }
-    job->function = nullptr;
+    job->function = func;
     job->parent = NO_JOB;
     if (parent) {
         assert(parent >= mJobStorageBase && parent < mJobStorageBase + MAX_JOB_COUNT);
@@ -330,10 +334,18 @@ JobSystem::Job* JobSystem::retain(Job* job) noexcept {
     return job;
 }
 
+void JobSystem::clearRoot(Job* job) noexcept {
+    // A later group may already have installed a different root.
+    if (mRootJob.load(std::memory_order_relaxed) == job) {
+        mRootJob.compare_exchange_strong(job, nullptr, std::memory_order_relaxed);
+    }
+}
+
 void JobSystem::decRef(Job* job) noexcept {
     auto const refs = job->refCount.fetch_sub(1, std::memory_order_acq_rel);
     assert(refs > 0);
     if (refs == 1) {
+        clearRoot(job);
         mJobPool.destroy(job);
     }
 }
@@ -599,7 +611,7 @@ bool JobSystem::execute(ThreadState& state) noexcept {
         assert((job->runningJobCount.load(std::memory_order_relaxed) & JOB_COUNT_MASK) >= 1);
         if (FJL_LIKELY(job->function)) {
             job->id = ThreadId(&state - mThreadStates.data());
-            job->function(job->storage, this, job);
+            job->function(job->storage, *this, job);
             job->id = invalidThreadId;
         }
         finish(job);
@@ -655,7 +667,8 @@ void JobSystem::finish(Job* job) noexcept {
             if (waiters) {
                 notify = true;
             }
-            Job* const parent = job->parent == NO_JOB ? nullptr : &storage[job->parent];
+            uint16_t const index = job->parent & NO_JOB;
+            Job* const parent = index == NO_JOB ? nullptr : &storage[index];
             decRef(job);
             job = parent;
         } else {
@@ -673,8 +686,9 @@ void JobSystem::finish(Job* job) noexcept {
 
 void JobSystem::cancel(Job*& job) noexcept {
     if (job) {
-        if (job->function) {
-            job->function(job->storage, nullptr, job);
+        clearRoot(job);
+        if (job->parent & MANAGED) {
+            job->function(job->storage, *this, nullptr);
         }
         finish(job);
         job = nullptr;
@@ -740,6 +754,7 @@ void JobSystem::waitAndRelease(Job*& job) noexcept {
             }
         }
     }
+    clearRoot(job);
     release(job);
 }
 

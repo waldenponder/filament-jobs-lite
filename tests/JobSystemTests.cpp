@@ -5,6 +5,7 @@
 #include <array>
 #include <chrono>
 #include <cstdlib>
+#include <functional>
 #include <future>
 #include <iostream>
 #include <memory>
@@ -14,6 +15,7 @@
 
 using utils::JobSystem;
 using Job = JobSystem::Job;
+using utils::jobs::createJob;
 using utils::jobs::parallel_for;
 using namespace std::chrono_literals;
 
@@ -23,11 +25,22 @@ using namespace std::chrono_literals;
 } } while (false)
 
 void compatibility() {
+    utils::WorkStealingDequeue<int, 8> queue;
+    CHECK(queue.getSize() == 8 && queue.getCount() == 0);
+    queue.push(1);
+    queue.push(2);
+    CHECK(queue.getCount() == 2 && queue.steal() == 1);
+    CHECK(queue.pop() == 2 && queue.getCount() == 0);
+
     // Taking addresses exercises the pre-C++17 definitions across translation units.
     using Splitter = utils::jobs::CountSplitter<16>;
     const volatile uint32_t* threads = &JobSystem::MAX_THREADS;
     const volatile size_t* chunk = &Splitter::CHUNK_SIZE;
     CHECK(*threads == 32 && *chunk == 16);
+    const volatile size_t* words = &Job::JOB_STORAGE_SIZE_WORDS;
+    CHECK(*words * sizeof(void*) >= sizeof(std::function<void()>));
+    std::cout << "Job bytes = " << sizeof(Job) << ", inline bytes = "
+              << Job::JOB_STORAGE_SIZE_BYTES << '\n';
 
     // Test the portable fallback even when this compiler has a ctz intrinsic.
     for (unsigned i = 0; i < 32; ++i) {
@@ -35,6 +48,85 @@ void compatibility() {
         CHECK(utils::detail::details::ctz(mask) == i);
         CHECK(utils::detail::ctz(mask) == i);
     }
+}
+
+void boundJobs(uint32_t workers) {
+    JobSystem js(workers);
+    js.adopt();
+    int result = 0;
+    js.runAndWait(utils::jobs::createJob(js, nullptr,
+            [&](int a, int b) { result = a + b; }, 40, 2));
+    CHECK(result == 42);
+
+    struct Receiver {
+        int value = 0;
+        void add(int n) { value += n; }
+        void operator()(JobSystem&, Job* parent, int n) {
+            CHECK(!parent);
+            add(n);
+        }
+    } receiver;
+    js.runAndWait(createJob(js, nullptr, std::ref(receiver), std::ref(js), nullptr, 10));
+    js.runAndWait(createJob(js, nullptr, &Receiver::add, &receiver, 20));
+    js.runAndWait(createJob(js, nullptr, &Receiver::add, std::ref(receiver), 12));
+    CHECK(receiver.value == 42);
+
+    std::array<int, 128> big{};
+    big.back() = 100;
+    auto* group = js.createJob();
+    auto* large = createJob(js, group, [big, &result] { result = big.back(); });
+    auto keep = std::make_shared<int>(1);
+    auto* cancelled = createJob(js, group, [keep] { (void)keep; CHECK(false); });
+    CHECK(group && large && cancelled && keep.use_count() > 1);
+    js.cancel(cancelled);
+    CHECK(!cancelled && keep.use_count() == 1);
+    js.run(large);
+    js.runAndWait(group);
+    CHECK(result == 100);
+    js.emancipate();
+}
+
+void rootsAndRawJobs() {
+    JobSystem js(JobSystem::SINGLE_THREADED);
+    js.adopt();
+    auto* root = js.setRootJob(js.createJob());
+    CHECK(root);
+    int result = 0;
+    auto* child = createJob(js, nullptr, [&] { ++result; });
+    CHECK(child);
+    js.run(child);
+    auto* extra = JobSystem::retain(root);
+    js.runAndWait(root);
+    CHECK(!root && result == 1);
+    // The root must be cleared by the wait even while another reference is held.
+    auto* next = js.setRootJob(js.createJob());
+    js.release(std::move(extra));
+    CHECK(next);
+    struct Payload {
+        explicit Payload(int* p) : out(p) {}
+        ~Payload() { ++*out; }
+        int* out;
+    };
+    JobSystem::JobFunc callback = [](void* data, JobSystem& pool, Job* self) {
+        CHECK(pool.getThreadCount() == 0 && JobSystem::getThreadId(self) == 0);
+        auto* payload = static_cast<Payload*>(data);
+        *payload->out += 40;
+        payload->~Payload();
+    };
+    auto* raw = js.emplaceJobRaw<Payload>(nullptr, callback, &result);
+    CHECK(raw);
+    js.run(raw);
+    auto* skipped = js.create(nullptr, [](void*, JobSystem&, Job*) { CHECK(false); });
+    CHECK(skipped);
+    js.cancel(skipped);
+    js.runAndWait(next);
+    CHECK(!skipped && result == 42);
+    auto* cancelledRoot = js.setRootJob(js.createJob());
+    js.cancel(cancelledRoot);
+    js.runAndWait(js.create(nullptr, [](void* storage, JobSystem&, Job* self) {
+        CHECK(storage && self);
+    }));
+    js.emancipate();
 }
 
 void ranges(uint32_t workers) {
@@ -73,6 +165,21 @@ void ranges(uint32_t workers) {
     for (int value : data) {
         CHECK(value == 1);
     }
+    utils::Slice<int> slice(data);
+    js.runAndWait(parallel_for(js, nullptr, slice.subspan(1, 125),
+            [](int* p, uint32_t count) {
+                for (uint32_t i = 0; i < count; ++i) ++p[i];
+            }));
+    CHECK(data[0] == 1 && data[126] == 1);
+    utils::Slice<const int> readOnly = slice;
+    std::atomic<int> sum{0};
+    js.runAndWait(parallel_for(js, nullptr, readOnly,
+            [&](const int* p, size_t count) {
+                for (size_t i = 0; i < count; ++i) sum += p[i];
+            }, utils::jobs::CountSplitter<3>{}));
+    CHECK(sum == 252);
+    js.runAndWait(parallel_for(js, nullptr, utils::Slice<int>{},
+            [](int*, uint32_t) { CHECK(false); }));
 
     auto never = [](uint32_t, uint32_t) { CHECK(false); };
     auto* empty = parallel_for(js, nullptr, 0u, 0u, never);
@@ -122,6 +229,8 @@ void exhaustion() {
         CHECK(slot);
     }
     CHECK(!js.createJob());
+    CHECK(!createJob(js, nullptr, [] { CHECK(false); }));
+    CHECK(!js.emplaceJobRaw<int>(nullptr, nullptr, 42));
     js.runAndWait(job); // No helper slots. The root must claim every chunk itself.
     CHECK(count == 1000);
     for (auto& slot : slots) {
@@ -312,6 +421,9 @@ void drain(uint32_t workers) {
 
 int main() {
     compatibility();
+    boundJobs(JobSystem::SINGLE_THREADED);
+    boundJobs(2);
+    rootsAndRawJobs();
     ranges(JobSystem::SINGLE_THREADED);
     ranges(4);
     cancellationAndLifetime();

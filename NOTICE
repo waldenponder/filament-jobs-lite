@@ -6,6 +6,7 @@ https://github.com/google/filament/tree/4ba9a34739acd325f3fad13cbd5fde3ca8b33eac
 
 Upstream sources retained at their original paths relative to libs/utils:
   include/utils/{JobSystem,WorkStealingDequeue,Allocator}.h
+  include/utils/Slice.h and the combine_fast helper from include/utils/Hash.h
   include/utils/{compiler,algorithm,architecture,memalign}.h
   include/utils/{Mutex,Condition}.h and their generic/ and linux/ backends
   include/private/utils/ThreadMap.h
@@ -16,7 +17,7 @@ Upstream sources built as part of JobSystem.cpp:
   src/Allocator.cpp                  -> src/Allocator.inl
   src/linux/{Mutex,Condition}.cpp    -> src/linux/{Mutex,Condition}.inl
 
-Changes include a reduced API and allocator policy set, C++14 compatibility,
-separate atomic free-list links, cancellation cleanup, shutdown draining,
+Changes include a reduced utility and allocator policy set, C++14 compatibility,
+separate atomic free-list links, typed job cancellation cleanup, shutdown draining,
 atomic deque slots, a wide range cursor and standalone build support.
 No affiliation with or endorsement by Google is implied.

@@ -21,9 +21,11 @@ logging framework, tracing backend or rendering engine is required.
 - Platform hooks follow Filament. Thread naming is supported on Windows, Linux
   and Apple platforms. Priority hints apply on Android and Apple platforms.
   `setThreadAffinityById` is opt-in on Linux. Unsupported hooks do nothing.
-- The public API is a subset. Local changes include destruction of cancelled
-  captures, draining submitted work at shutdown, atomic deque slots and a wide
-  parallel range cursor. See [NOTICE](NOTICE) for the pinned upstream revision.
+- The scheduling API follows the [pinned Filament header](https://github.com/google/filament/blob/4ba9a34739acd325f3fad13cbd5fde3ca8b33eac/libs/utils/include/utils/JobSystem.h).
+  The Filament diagnostic stream operator, tracing and unrelated utility APIs are
+  omitted. Construction can propagate allocation or thread startup errors. Local
+  changes include cleanup of cancelled typed jobs, draining submitted work at
+  shutdown, atomic deque slots and a wide parallel range cursor.
 
 ## Use the source
 
@@ -81,6 +83,27 @@ int main() {
 }
 ```
 
+To bind arguments, use the free function `utils::jobs::createJob`. It passes only
+the arguments you provide. As in Filament, it uses `std::bind` and
+`std::function<void()>`. The bound callable must be copyable and may allocate.
+
+```cpp
+// js is adopted. Keep borrowed objects alive through completion.
+int result = 0;
+auto* job = utils::jobs::createJob(js, nullptr,
+        [](int& out, int n) { out = n; }, std::ref(result), 42);
+if (!job) return 1;
+js.runAndWait(job);
+
+struct Receiver {
+    int value = 0;
+    void set(int n) { value = n; }
+} receiver;
+auto* member = utils::jobs::createJob(js, nullptr, &Receiver::set, &receiver, 42);
+if (!member) return 1;
+js.runAndWait(member);
+```
+
 For a group of independent tasks, create the children before submitting the parent.
 The parent callback can run before its children. Waiting for the parent covers the whole tree.
 
@@ -113,7 +136,12 @@ js.runAndWait(group);
   Use `JobSystem::SINGLE_THREADED` for caller-only execution.
 - A system has 16,384 job slots. Check for `nullptr` on allocation failure.
   Submit each new job once or call `cancel(job)` before submission. Cancellation
-  destroys the captured object and accounts for that child in its parent.
+  destroys typed captures and accounts for that child in its parent.
+- `js.setRootJob(group)` makes a null parent refer to that group across the system.
+  Install the root before creating children and finish attaching them before
+  submitting the root. Waiting on or cancelling the root clears it. Use
+  `js.setRootJob(nullptr)` to detach it earlier. Coordinate root changes with all
+  submitters. The deprecated `setMasterJob` forwards to `setRootJob`.
 - `run(job)` consumes the handle. For deferred waiting, keep the return value of
   `auto* pending = js.runAndRetain(job)` and call `js.waitAndRelease(pending)`.
   Do not reuse the original pointer after submission. Each additional waiter needs
@@ -122,13 +150,23 @@ js.runAndWait(group);
 - Waits may run other jobs on the calling thread. Avoid cycles and waiting on an
   ancestor. Keep captures alive through completion and stop all external submitters
   before destroying the system. Destruction drains submitted work.
-- Callbacks and their moves must not throw. Each job has 48 bytes of inline storage.
-  A range callback can use up to 24 bytes, including the data pointer for the pointer
-  overload. Use references for larger captures and synchronize shared writes.
+- Callbacks and their moves must not throw. Filament reserves the larger of 48
+  bytes and `sizeof(std::function<void()>)` for inline storage. Check
+  `JobSystem::Job::JOB_STORAGE_SIZE_BYTES` on your platform. MSVC x64 uses 64 bytes
+  of storage in a 128-byte job. A 48-byte slot fits in a 64-byte job. Range
+  callbacks share the slot with the range state and any data pointer. Use
+  references for large captures and synchronize shared writes.
 - `emplaceJob<T>` constructs a callable in the slot. Use `createJob<T, &T::method>`
   with an object pointer to call a member on a borrowed object, or pass the object
   by value to store it in the slot. The member takes `(JobSystem&, Job*)`.
-- `parallel_for` passes a first index (or data pointer) and a **count**. The same
+- `create(parent, func)` and `emplaceJobRaw<T>(parent, func, args...)` take a
+  `JobSystem::JobFunc` with signature `void(void*, JobSystem&, Job*)`. The latter
+  constructs a payload in place. Raw payloads have no automatic destructor.
+  The callback owns cleanup on execution. Cancellation skips the callback, so
+  prefer typed jobs for resources that need cleanup on cancellation.
+- `parallel_for` accepts an index range, a pointer and count, or a non-owning
+  `utils::Slice<T>` with an optional splitter. Keep the underlying storage alive
+  through completion. The callback receives a first index or pointer and a **count**. The same
   const callable can run on several threads. The default splitter is `CountSplitter<16>`.
   Custom splitters can provide `getChunkSize()` or `getChunkSize(count, threads)`.
   An empty range creates a no-op. Counts above 2^31 − 1 or ranges beyond 2^32 return

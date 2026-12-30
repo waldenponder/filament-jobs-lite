@@ -79,6 +79,14 @@ public:
     inline TYPE pop() noexcept;
     inline TYPE steal() noexcept;
 
+    size_t getSize() const noexcept { return COUNT; }
+
+    // Diagnostic snapshot only. A concurrent pop may briefly cross the top.
+    size_t getCount() const noexcept {
+        index_t const bottom = mBottom.load(std::memory_order_relaxed);
+        index_t const top = mTop.load(std::memory_order_relaxed);
+        return bottom > top ? static_cast<size_t>(bottom - top) : 0;
+    }
 };
 
 /*
@@ -213,4 +221,5 @@ TYPE WorkStealingDequeue<TYPE, COUNT>::steal() noexcept {
 
 
 } // namespace detail
+using detail::WorkStealingDequeue;
 } // namespace utils

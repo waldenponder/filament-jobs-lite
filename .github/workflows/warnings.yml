@@ -5,6 +5,11 @@ on:
   push:
     paths:
       - .github/workflows/warnings.yml
+      - CMakeLists.txt
+      - include/**
+      - src/**
+      - tests/**
+      - examples/**
 
 permissions:
   contents: read
