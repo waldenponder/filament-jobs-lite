@@ -20,6 +20,14 @@
 
 #include <stddef.h>
 
+#if __cplusplus >= 201703L || (defined(_MSVC_LANG) && _MSVC_LANG >= 201703L)
+#    define FJL_CXX17 1
+#    define FJL_NODISCARD [[nodiscard]]
+#else
+#    define FJL_CXX17 0
+#    define FJL_NODISCARD
+#endif
+
 // compatibility with non-clang compilers...
 #ifndef __has_attribute
 #define __has_attribute(x) 0

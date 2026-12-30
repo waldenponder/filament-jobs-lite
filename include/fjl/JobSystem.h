@@ -21,28 +21,32 @@
 #include <fjl/detail/Allocator.h>
 #include <fjl/detail/Condition.h>
 #include <fjl/detail/Mutex.h>
+#include <fjl/detail/WorkStealingDequeue.h>
 #include <fjl/detail/architecture.h>
 #include <fjl/detail/memalign.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cassert>
-#include <vector>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <new>
+#include <thread>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
-namespace fjl {
+namespace utils {
 
 namespace detail {
 template<typename VALUE> class ThreadMap;
 }
 
-namespace jobs::details {
+namespace jobs {
+namespace details {
 template<typename F> struct ParallelForJobData;
+}
 }
 
 class JobSystem {
@@ -65,14 +69,14 @@ public:
         Job() noexcept {}
 
         // A null system requests destruction of a cancelled, unsubmitted job.
-        std::byte storage[JOB_STORAGE_SIZE_BYTES];
-        void (*function)(void*, JobSystem*, Job*) noexcept;
+        unsigned char storage[JOB_STORAGE_SIZE_BYTES];
+        void (*function)(void*, JobSystem*, Job*);
         uint16_t parent;
         ThreadId id = invalidThreadId;
         std::atomic<uint8_t> refCount{1};
         std::atomic<uint32_t> runningJobCount{1};
     };
-    static_assert(sizeof(Job) == 64);
+    static_assert(sizeof(Job) == 64, "A job must fit in one cache line");
 
     // 0 selects a worker count automatically. External callers must adopt().
     explicit JobSystem(uint32_t userThreadCount = 0, uint32_t adoptableThreadsCount = 1);
@@ -86,15 +90,15 @@ public:
     // Create a group, or a callback taking (JobSystem&, Job*). The parent
     // completes only after its own callback and all descendants have finished.
     // Creation returns nullptr if all MAX_JOB_COUNT slots are in use.
-    [[nodiscard]] Job* createJob(Job* parent = nullptr) noexcept;
+    FJL_NODISCARD Job* createJob(Job* parent = nullptr) noexcept;
 
     template<typename T>
-    [[nodiscard]] Job* createJob(Job* parent, T functor) noexcept {
+    FJL_NODISCARD Job* createJob(Job* parent, T functor) noexcept {
         return emplaceJob<T>(parent, std::move(functor));
     }
 
     template<typename T, typename... Args>
-    [[nodiscard]] Job* emplaceJob(Job* parent, Args&&... args) noexcept {
+    FJL_NODISCARD Job* emplaceJob(Job* parent, Args&&... args) noexcept {
         return emplace<T>(parent, [](void* storage, JobSystem* js, Job* job) noexcept {
             T* const that = static_cast<T*>(storage);
             if (js) {
@@ -105,19 +109,19 @@ public:
     }
 
     template<typename T, void(T::*method)(JobSystem&, Job*)>
-    [[nodiscard]] Job* createJob(Job* parent, T* data) noexcept {
+    FJL_NODISCARD Job* createJob(Job* parent, T* data) noexcept {
         return createJob(parent, [data](JobSystem& js, Job* job) {
             (data->*method)(js, job);
         });
     }
 
     template<typename T, void(T::*method)(JobSystem&, Job*)>
-    [[nodiscard]] Job* createJob(Job* parent, T data) noexcept {
+    FJL_NODISCARD Job* createJob(Job* parent, T data) noexcept {
         return emplaceJob<T, method>(parent, std::move(data));
     }
 
     template<typename T, void(T::*method)(JobSystem&, Job*), typename... Args>
-    [[nodiscard]] Job* emplaceJob(Job* parent, Args&&... args) noexcept {
+    FJL_NODISCARD Job* emplaceJob(Job* parent, Args&&... args) noexcept {
         return emplace<T>(parent, [](void* storage, JobSystem* js, Job* job) noexcept {
             auto* const that = static_cast<T*>(storage);
             if (js) {
@@ -138,8 +142,8 @@ public:
     void runAndWait(Job*&& job) noexcept { runAndWait(job); }
 
     // Keep one reference per waiter. Waiting also executes available work.
-    [[nodiscard]] static Job* retain(Job* job) noexcept;
-    [[nodiscard]] Job* runAndRetain(Job* job) noexcept;
+    FJL_NODISCARD static Job* retain(Job* job) noexcept;
+    FJL_NODISCARD Job* runAndRetain(Job* job) noexcept;
     void release(Job*& job) noexcept;
     void waitAndRelease(Job*& job) noexcept;
 
@@ -172,15 +176,16 @@ private:
     static constexpr uint32_t WAITER_COUNT_SHIFT = 24;
     static constexpr uint32_t JOB_COUNT_MASK = (1u << WAITER_COUNT_SHIFT) - 1;
     static constexpr uint16_t NO_JOB = UINT16_MAX;
-    static_assert(MAX_JOB_COUNT < NO_JOB && MAX_JOB_COUNT <= JOB_COUNT_MASK);
+    static_assert(MAX_JOB_COUNT < NO_JOB && MAX_JOB_COUNT <= JOB_COUNT_MASK,
+            "Job indices and unfinished counts must fit in their fields");
 
     template<typename F> friend struct jobs::details::ParallelForJobData;
-    using JobFunc = void(*)(void*, JobSystem*, Job*) noexcept;
+    using JobFunc = void(*)(void*, JobSystem*, Job*);
     template<typename T, typename... Args>
     Job* emplace(Job* parent, JobFunc func, Args&&... args) noexcept {
         static_assert(sizeof(T) <= Job::JOB_STORAGE_SIZE_BYTES,
                 "Job too large. Capture large objects by reference.");
-        static_assert(alignof(T) <= alignof(Job));
+        static_assert(alignof(T) <= alignof(Job), "Job capture requires stricter alignment");
         Job* const job = createJob(parent);
         if (job) {
             ::new (static_cast<void*>(job->storage)) T(std::forward<Args>(args)...);
@@ -189,7 +194,44 @@ private:
         return job;
     }
 
-    struct ThreadState;
+    struct alignas(detail::CACHELINE_SIZE) ThreadState {
+        class default_random_engine {
+            static constexpr uint32_t m = 0x7fffffffu;
+            uint32_t mState; // must be 0 < seed < 0x7fffffff
+        public:
+            using result_type = uint32_t;
+
+            static constexpr result_type (min)() noexcept {
+                return 1;
+            }
+
+            static constexpr result_type (max)() noexcept {
+                return m - 1;
+            }
+
+            constexpr explicit default_random_engine(uint32_t const seed = 1u) noexcept
+                    : mState(((seed % m) == 0u) ? 1u : seed % m) {
+            }
+
+            uint32_t operator()() noexcept {
+                return mState = uint32_t((uint64_t(mState) * 48271u) % m);
+            }
+        };
+        // Keep nextJob next to the deque indices, isolated from owner-only fields.
+        struct Shared {
+            std::atomic<uint16_t> nextJob{0};
+            detail::WorkStealingDequeue<uint16_t, MAX_JOB_COUNT> workQueue;
+        } shared;
+        unsigned char sharedPadding[detail::CACHELINE_SIZE - sizeof(Shared) % detail::CACHELINE_SIZE];
+
+        struct Owner {
+            JobSystem* js = nullptr;
+            std::thread thread;
+            default_random_engine rndGen;
+        } owner;
+        unsigned char ownerPadding[detail::CACHELINE_SIZE - sizeof(Owner) % detail::CACHELINE_SIZE];
+    };
+
     using Mutex = detail::Mutex;
     using Condition = detail::Condition;
     using UniqueLock = detail::UniqueLock<Mutex>;
@@ -214,7 +256,7 @@ private:
     Job* pop(ThreadState& state) noexcept;
     Job* stealFrom(ThreadState& victim) noexcept;
 
-    [[nodiscard]]
+    FJL_NODISCARD
     uint32_t wait(UniqueLock& lock, Job* job) noexcept;
     void waitForWork(UniqueLock& lock) noexcept;
     void waitForJob(UniqueLock& lock) noexcept;
@@ -255,7 +297,7 @@ namespace jobs {
 template<size_t COUNT = 1, size_t MAX_SPLITS = 12>
 class CountSplitter {
 public:
-    static_assert(COUNT > 0 && MAX_SPLITS < 32);
+    static_assert(COUNT > 0 && MAX_SPLITS < 32, "Invalid chunk size or split count");
     static constexpr size_t CHUNK_SIZE = COUNT;
     static constexpr size_t MAX_CHUNKS = size_t{1} << MAX_SPLITS;
     size_t getChunkSize(size_t totalCount, size_t) const noexcept {
@@ -263,6 +305,13 @@ public:
         return (std::max)(COUNT, dynamicChunk);
     }
 };
+
+#if !FJL_CXX17
+template<size_t COUNT, size_t MAX_SPLITS>
+constexpr size_t CountSplitter<COUNT, MAX_SPLITS>::CHUNK_SIZE;
+template<size_t COUNT, size_t MAX_SPLITS>
+constexpr size_t CountSplitter<COUNT, MAX_SPLITS>::MAX_CHUNKS;
+#endif
 
 namespace details {
 
@@ -287,21 +336,36 @@ struct SplitterTraits {
             "Custom splitter must define getChunkSize() or getChunkSize(count, threadCount). "
             "The old split() method is no longer supported.");
 
-    static size_t getChunkSize(const S& splitter, uint32_t const totalCount, uint32_t const threadCount) noexcept {
-        if constexpr (has_chunk_size_2) {
-            return std::max<size_t>(1, splitter.getChunkSize(totalCount, (std::max)(1u, threadCount)));
-        } else if constexpr (has_chunk_size_0) {
-            return std::max<size_t>(1, splitter.getChunkSize());
-        }
+    static size_t getChunkSize(const S& splitter, uint32_t count, uint32_t threads) noexcept {
+        return chunk(splitter, count, threads, std::integral_constant<bool, has_chunk_size_2>{});
+    }
+
+private:
+    static size_t chunk(const S& splitter, uint32_t count, uint32_t threads, std::true_type) noexcept {
+        return std::max<size_t>(1, splitter.getChunkSize(count, (std::max)(1u, threads)));
+    }
+
+    static size_t chunk(const S& splitter, uint32_t, uint32_t, std::false_type) noexcept {
+        return std::max<size_t>(1, splitter.getChunkSize());
     }
 };
 
+// Check the actual const call expression in C++14, including generic lambdas.
+template<typename F, typename First>
+struct IsRangeCallback {
+    template<typename T>
+    static auto test(int) -> decltype(
+            void(std::declval<const T&>()(std::declval<First>(), uint32_t{})), std::true_type{});
+    template<typename>
+    static auto test(...) -> std::false_type;
+    static constexpr bool value = decltype(test<F>(0))::value;
+};
 
 template<typename F>
 struct ParallelForJobData {
     using Functor = F;
 
-    static_assert(std::is_invocable_v<const Functor&, uint32_t, uint32_t>,
+    static_assert(IsRangeCallback<Functor, uint32_t>::value,
             "parallel_for functor must be const-invocable because a single functor instance "
             "is shared and invoked concurrently across all worker threads. "
             "Mutable lambdas or functors with non-const operator() are prohibited. "
@@ -322,7 +386,7 @@ struct ParallelForJobData {
         uint64_t offset;
         while ((offset = nextOffset.fetch_add(chunkSize, std::memory_order_relaxed)) < count) {
             uint32_t const chunk = std::min<uint32_t>(chunkSize, count - uint32_t(offset));
-            std::as_const(functor)(start + uint32_t(offset), chunk);
+            static_cast<const Functor&>(functor)(start + uint32_t(offset), chunk);
         }
     }
 
@@ -387,7 +451,7 @@ struct ParallelForJobData {
 
 // Returns a job. Each callback gets (first index, number of items), not an end index.
 template<typename S, typename F>
-[[nodiscard]] JobSystem::Job* parallel_for(JobSystem& js, JobSystem::Job* parent,
+FJL_NODISCARD JobSystem::Job* parallel_for(JobSystem& js, JobSystem::Job* parent,
         uint32_t start, uint32_t count, F functor, const S& splitter) noexcept {
     if (!count) {
         return js.createJob(parent);
@@ -397,36 +461,35 @@ template<typename S, typename F>
     }
     uint32_t const threads = (std::max)(1u, uint32_t(js.getActiveThreadCount()));
     size_t const requested = details::SplitterTraits<S>::getChunkSize(splitter, count, threads);
-    uint32_t const chunkSize = uint32_t(std::clamp<size_t>(requested, 1, count));
+    uint32_t const chunkSize = uint32_t(std::min<size_t>(requested, count));
     uint32_t const numChunks = ((count - 1) / chunkSize) + 1;
     return details::ParallelForJobData<F>::create(js, parent, start, count, chunkSize,
             (std::min)(threads, numChunks), std::move(functor));
 }
 
 template<typename F>
-[[nodiscard]] JobSystem::Job* parallel_for(JobSystem& js, JobSystem::Job* parent,
+FJL_NODISCARD JobSystem::Job* parallel_for(JobSystem& js, JobSystem::Job* parent,
         uint32_t const start, uint32_t const count, F functor) noexcept {
     return parallel_for(js, parent, start, count, std::move(functor), CountSplitter<16>{});
 }
 
 template<typename T, typename S, typename F>
-[[nodiscard]] JobSystem::Job* parallel_for(JobSystem& js, JobSystem::Job* parent,
+FJL_NODISCARD JobSystem::Job* parallel_for(JobSystem& js, JobSystem::Job* parent,
         T* const data, uint32_t const count, F functor, const S& splitter) noexcept {
-    static_assert(std::is_invocable_v<const std::remove_reference_t<F>&, T*, size_t> ||
-                  std::is_invocable_v<const std::remove_reference_t<F>&, T*, uint32_t>,
+    static_assert(details::IsRangeCallback<F, T*>::value,
             "parallel_for functor must be const-invocable because a single functor instance "
             "is shared and invoked concurrently across all worker threads.");
     auto user = [data, f = std::move(functor)](uint32_t const s, uint32_t const c) {
-        std::as_const(f)(data + s, c);
+        f(data + s, c);
     };
     return parallel_for(js, parent, 0, count, std::move(user), splitter);
 }
 
 template<typename T, typename F>
-[[nodiscard]] JobSystem::Job* parallel_for(JobSystem& js, JobSystem::Job* parent,
+FJL_NODISCARD JobSystem::Job* parallel_for(JobSystem& js, JobSystem::Job* parent,
         T* const data, uint32_t const count, F functor) noexcept {
     return parallel_for(js, parent, data, count, std::move(functor), CountSplitter<16>{});
 }
 
 } // namespace jobs
-} // namespace fjl
+} // namespace utils

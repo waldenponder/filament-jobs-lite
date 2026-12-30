@@ -17,7 +17,6 @@
 // Modified for filament-jobs-lite. See NOTICE for the upstream revision and changes.
 
 #include <fjl/JobSystem.h>
-#include "WorkStealingDequeue.h"
 
 #include "Allocator.inl"
 #include "ThreadMap.h"
@@ -60,7 +59,16 @@
 #    include <sched.h>
 #endif
 
-namespace fjl {
+namespace utils {
+
+#if !FJL_CXX17
+// Public constants can be bound to references or have their addresses taken.
+constexpr size_t JobSystem::MAX_JOB_COUNT;
+constexpr uint32_t JobSystem::MAX_THREADS;
+constexpr uint32_t JobSystem::SINGLE_THREADED;
+constexpr JobSystem::ThreadId JobSystem::invalidThreadId;
+constexpr size_t JobSystem::Job::JOB_STORAGE_SIZE_BYTES;
+#endif
 
 void JobSystem::setThreadName(const char* threadName) noexcept {
 #if defined(__linux__)
@@ -75,7 +83,7 @@ void JobSystem::setThreadName(const char* threadName) noexcept {
     const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, threadName, -1, nullptr, 0);
     if (size > 0) {
         std::wstring u16name(static_cast<size_t>(size), L'\0');
-        if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, threadName, -1, u16name.data(), size)) {
+        if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, threadName, -1, &u16name[0], size)) {
             SetThreadDescription(GetCurrentThread(), u16name.c_str());
         }
     }
@@ -137,44 +145,6 @@ void JobSystem::setThreadAffinityById(size_t id) noexcept {
 #endif
 }
 
-struct alignas(detail::CACHELINE_SIZE) JobSystem::ThreadState {
-    class default_random_engine {
-        static constexpr uint32_t m = 0x7fffffffu;
-        uint32_t mState; // must be 0 < seed < 0x7fffffff
-    public:
-        using result_type = uint32_t;
-
-        static constexpr result_type min() noexcept {
-            return 1;
-        }
-
-        static constexpr result_type max() noexcept {
-            return m - 1;
-        }
-
-        constexpr explicit default_random_engine(uint32_t const seed = 1u) noexcept
-                : mState(((seed % m) == 0u) ? 1u : seed % m) {
-        }
-
-        uint32_t operator()() noexcept {
-            return mState = uint32_t((uint64_t(mState) * 48271u) % m);
-        }
-    };
-    // Keep nextJob next to the deque indices, isolated from owner-only fields.
-    struct Shared {
-        std::atomic<uint16_t> nextJob{0};
-        detail::WorkStealingDequeue<uint16_t, MAX_JOB_COUNT> workQueue;
-    } shared;
-    std::byte sharedPadding[detail::CACHELINE_SIZE - sizeof(Shared) % detail::CACHELINE_SIZE];
-
-    struct Owner {
-        JobSystem* js = nullptr;
-        std::thread thread;
-        default_random_engine rndGen;
-    } owner;
-    std::byte ownerPadding[detail::CACHELINE_SIZE - sizeof(Owner) % detail::CACHELINE_SIZE];
-};
-
 // malloc() doesn't guarantee Job's alignment, so the job pool gets alignof(Job) - 1 extra bytes
 // and always fits MAX_JOB_COUNT jobs.
 FJL_NOINLINE
@@ -189,12 +159,10 @@ JobSystem::JobSystem(uint32_t const userThreadCount, uint32_t adoptableThreadsCo
         if (threadPoolCount == 0) {
             // Default value depends on hardware concurrency.
             unsigned int hwThreads = std::thread::hardware_concurrency();
-            if constexpr (FJL_HAS_HYPER_THREADING) {
-                // For now we avoid using HT, this simplifies profiling.
-                // TODO: figure-out what to do with Hyper-threading
-                // since we assumed HT, always round-up to an even number of cores (to play it safe)
-                hwThreads = (hwThreads + 1) / 2;
-            }
+#if FJL_HAS_HYPER_THREADING
+            // Filament's x86 heuristic estimates physical cores and rounds up.
+            hwThreads = (hwThreads + 1) / 2;
+#endif
             // one of the thread will be the user thread
             threadPoolCount = hwThreads > 1 ? hwThreads - 1 : 1;
         }
@@ -228,8 +196,9 @@ JobSystem::JobSystem(uint32_t const userThreadCount, uint32_t adoptableThreadsCo
     }
     mAdoptableSlotsMask.store(adoptableMask, std::memory_order_relaxed);
 
-    static_assert(std::atomic<bool>::is_always_lock_free);
-    static_assert(std::atomic<uint32_t>::is_always_lock_free);
+    static_assert(ATOMIC_BOOL_LOCK_FREE == 2, "JobSystem requires lock-free flags");
+    static_assert(ATOMIC_INT_LOCK_FREE == 2 && sizeof(unsigned int) == sizeof(uint32_t),
+            "JobSystem requires lock-free 32-bit counters");
 
     const size_t hardwareThreadCount = mThreadCount;
     auto& states = mThreadStates;
@@ -342,9 +311,10 @@ JobSystem::Job* JobSystem::createJob(Job* parent) noexcept {
     job->parent = NO_JOB;
     if (parent) {
         assert(parent >= mJobStorageBase && parent < mJobStorageBase + MAX_JOB_COUNT);
-        [[maybe_unused]] auto const before =
+        auto const before =
                 parent->runningJobCount.fetch_add(1, std::memory_order_relaxed);
         assert((before & JOB_COUNT_MASK) > 0);
+        (void)before;
         job->parent = uint16_t(parent - mJobStorageBase);
     }
     return job;
@@ -778,4 +748,4 @@ void JobSystem::runAndWait(Job*& job) noexcept {
     waitAndRelease(job);
 }
 
-} // namespace fjl
+} // namespace utils

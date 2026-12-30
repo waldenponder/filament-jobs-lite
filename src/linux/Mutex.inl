@@ -20,7 +20,8 @@
 
 #include <fjl/detail/linux/Mutex.h>
 
-namespace fjl::detail {
+namespace utils {
+namespace detail {
 namespace linuxutil {
 
 void Mutex::wait() noexcept {
@@ -34,4 +35,5 @@ void Mutex::wake() noexcept {
 }
 
 } // namespace linuxutil
-} // namespace fjl::detail
+} // namespace detail
+} // namespace utils

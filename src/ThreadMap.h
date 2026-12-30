@@ -33,7 +33,8 @@
 #include <assert.h>
 #include <stdint.h>
 
-namespace fjl::detail {
+namespace utils {
+namespace detail {
 
 /**
  * ThreadMap is a bounded-capacity, wait-free associative mapping from std::thread::id to
@@ -57,8 +58,9 @@ namespace fjl::detail {
  */
 template <typename VALUE>
 class ThreadMap {
-    static_assert(std::is_trivially_copyable_v<VALUE>,
+    static_assert(std::is_trivially_copyable<VALUE>::value,
             "ThreadMap requires VALUE to be trivially copyable (e.g. pointers, handles)");
+#if FJL_CXX17
     static_assert(std::atomic<VALUE>::is_always_lock_free,
             "ThreadMap requires std::atomic<VALUE> to be lock-free on this platform");
     static_assert(std::atomic<std::thread::id>::is_always_lock_free,
@@ -66,6 +68,24 @@ class ThreadMap {
     static_assert(std::has_unique_object_representations_v<std::thread::id>,
             "ThreadMap requires std::thread::id to have unique object representations "
             "(no padding bits)");
+#else
+    // C++14 has no atomic<T>::is_always_lock_free. Check the two types
+    // used by the scheduler with the compiler's lock-free primitives.
+#    if __has_builtin(__atomic_always_lock_free) || defined(__GNUC__)
+    static_assert(__atomic_always_lock_free(sizeof(VALUE), nullptr) &&
+                  __atomic_always_lock_free(sizeof(std::thread::id), nullptr),
+            "ThreadMap requires lock-free values and thread IDs");
+#    else
+    static_assert(std::is_pointer<VALUE>::value && ATOMIC_POINTER_LOCK_FREE == 2,
+            "ThreadMap requires lock-free worker pointers");
+    static_assert(sizeof(std::thread::id) == sizeof(unsigned int) && ATOMIC_INT_LOCK_FREE == 2,
+            "ThreadMap requires lock-free thread IDs");
+#    endif
+#    if __has_builtin(__has_unique_object_representations) || defined(_MSC_VER)
+    static_assert(__has_unique_object_representations(std::thread::id),
+            "ThreadMap requires thread IDs without padding");
+#    endif
+#endif
 
 public:
     using value_type = VALUE;
@@ -368,6 +388,7 @@ bool ThreadMap<VALUE>::empty() const noexcept {
     return size() == 0;
 }
 
-} // namespace fjl::detail
+} // namespace detail
+} // namespace utils
 
 #endif // FJL_THREADMAP_H

@@ -18,7 +18,8 @@
 
 #include <fjl/detail/Allocator.h>
 
-namespace fjl::detail {
+namespace utils {
+namespace detail {
 
 FreeList::InitInfo FreeList::init(void* begin, void* end,
         size_t const elementSize, size_t const alignment, size_t const extra) noexcept
@@ -36,7 +37,10 @@ FreeList::InitInfo FreeList::init(void* begin, void* end,
 FreeList::FreeList(void* begin, void* end,
         size_t const elementSize, size_t const alignment, size_t const extra) noexcept
 {
-    auto const [p, d, num] = init(begin, end, elementSize, alignment, extra);
+    auto const info = init(begin, end, elementSize, alignment, extra);
+    auto* const p = info.begin;
+    size_t const d = info.stride;
+    size_t const num = info.count;
     mCur = p;
     mEnd = pointermath::add(p, num * d);
     mBegin = p;
@@ -51,10 +55,13 @@ AtomicFreeList::AtomicFreeList(void* begin, void* end,
     // on some platform (e.g. web) this returns false. we really only care about mobile though.
     assert(mHead.is_lock_free());
 #endif
-    auto const [p, d, num] = FreeList::init(begin, end, elementSize, alignment, extra);
+    auto const info = FreeList::init(begin, end, elementSize, alignment, extra);
+    auto* const p = info.begin;
+    size_t const d = info.stride;
+    size_t const num = info.count;
     assert(d % sizeof(Node) == 0);
     assert(num <= INT32_MAX);
-    mStorage = reinterpret_cast<std::byte*>(p);
+    mStorage = reinterpret_cast<unsigned char*>(p);
     mNext = std::make_unique<std::atomic<int32_t>[]>(num);
     mHead.store({ -1, 0 }, std::memory_order_relaxed);
     mCurOffset.store(0, std::memory_order_relaxed);
@@ -63,4 +70,5 @@ AtomicFreeList::AtomicFreeList(void* begin, void* end,
     mExtra = uint32_t(extra);
 }
 
-} // namespace fjl::detail
+} // namespace detail
+} // namespace utils

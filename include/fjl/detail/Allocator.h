@@ -31,7 +31,8 @@
 #include <type_traits>
 #include <utility>
 
-namespace fjl::detail {
+namespace utils {
+namespace detail {
 
 namespace pointermath {
 
@@ -65,7 +66,7 @@ public:
     FreeList(FreeList&& rhs) noexcept = default;
     FreeList& operator=(FreeList&& rhs) noexcept = default;
 
-    [[nodiscard]] void* pop(size_t const stride, size_t const extra = 0) noexcept {
+    FJL_NODISCARD void* pop(size_t const stride, size_t const extra = 0) noexcept {
         assert(stride == mStride);
         assert(extra == mExtra);
         if (FJL_LIKELY(mHead != nullptr)) {
@@ -87,7 +88,7 @@ public:
         return nullptr;
     }
 
-    [[nodiscard]] void* pop() noexcept {
+    FJL_NODISCARD void* pop() noexcept {
         return pop(mStride, mExtra);
     }
 
@@ -135,7 +136,7 @@ public:
     AtomicFreeList(const AtomicFreeList& rhs) = delete;
     AtomicFreeList& operator=(const AtomicFreeList& rhs) = delete;
 
-    [[nodiscard]] void* pop(size_t const stride, size_t const extra = 0) noexcept {
+    FJL_NODISCARD void* pop(size_t const stride, size_t const extra = 0) noexcept {
         assert(stride % sizeof(Node) == 0);
         assert(stride == mStride);
         assert(extra == mExtra);
@@ -176,7 +177,7 @@ public:
         }
     }
 
-    [[nodiscard]] void* pop() noexcept {
+    FJL_NODISCARD void* pop() noexcept {
         return pop(mStride, mExtra);
     }
 
@@ -214,7 +215,7 @@ private:
 
     // One 32-bit link per slot. Offsets are measured in whole slots.
     std::unique_ptr<std::atomic<int32_t>[]> mNext;
-    std::byte* mStorage = nullptr;
+    unsigned char* mStorage = nullptr;
     uint32_t mEndOffset = 0;
     size_t mStride = 0;
     uint32_t mExtra = 0;
@@ -235,7 +236,7 @@ class PoolAllocator {
             (ELEMENT_SIZE + OFFSET + ALIGNMENT - 1) & ~(ALIGNMENT - 1);
 public:
     // our allocator concept
-    [[nodiscard]] void* alloc(size_t const size = ELEMENT_SIZE,
+    FJL_NODISCARD void* alloc(size_t const size = ELEMENT_SIZE,
                 size_t const alignment = ALIGNMENT, size_t const offset = OFFSET) noexcept {
         (void)size;
         (void)alignment;
@@ -390,7 +391,7 @@ public:
     }
 
     // some allocators don't support the "extra" parameter
-    [[nodiscard]] void* alloc(size_t size, size_t alignment = alignof(std::max_align_t)) noexcept {
+    FJL_NODISCARD void* alloc(size_t size, size_t alignment = alignof(std::max_align_t)) noexcept {
         std::lock_guard<LockingPolicy> guard(mLock);
         void* p = mAllocator.alloc(size, alignment);
         mListener.onAlloc(p, size, alignment, 0);
@@ -406,7 +407,7 @@ public:
     }
 
     template<typename T, size_t ALIGN = alignof(T), typename... ARGS>
-    [[nodiscard]] T* make(ARGS&& ... args) noexcept {
+    FJL_NODISCARD T* make(ARGS&& ... args) noexcept {
         void* const p = this->alloc(sizeof(T), ALIGN);
         return p ? new(p) T(std::forward<ARGS>(args)...) : nullptr;
     }
@@ -414,18 +415,18 @@ public:
     template<typename T>
     void destroy(T* p, size_t const size) noexcept {
         if (p) {
-            static_assert(!std::is_polymorphic_v<T> || std::has_virtual_destructor_v<T>,
+            static_assert(!std::is_polymorphic<T>::value || std::has_virtual_destructor<T>::value,
                     "Polymorphic types must declare a virtual destructor");
-            std::destroy_at(p);
+            p->~T();
             this->free((void*)p, size);
         }
     }
 
     // Visible if T is NOT polymorphic OR if T is final
-    template<typename T, std::enable_if_t<!std::is_polymorphic_v<T> || std::is_final_v<T>, int> = 0>
+    template<typename T, std::enable_if_t<!std::is_polymorphic<T>::value || std::is_final<T>::value, int> = 0>
     void destroy(T* p) noexcept {
         if (p) {
-            std::destroy_at(p);
+            p->~T();
             this->free((void*)p, sizeof(T));
         }
     }
@@ -453,4 +454,5 @@ private:
     TrackingPolicy mListener;
 };
 
-} // namespace fjl::detail
+} // namespace detail
+} // namespace utils

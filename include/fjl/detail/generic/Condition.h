@@ -23,7 +23,8 @@
 
 #include <stddef.h>
 
-namespace fjl::detail {
+namespace utils {
+namespace detail {
 
 class Condition : public std::condition_variable {
 public:
@@ -38,6 +39,7 @@ public:
     }
 };
 
-} // namespace fjl::detail
+} // namespace detail
+} // namespace utils
 
 #endif // FJL_GENERIC_CONDITION_H

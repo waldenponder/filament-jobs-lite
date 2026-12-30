@@ -1,6 +1,6 @@
 # filament-jobs-lite
 
-A source-only C++17 extraction of the [Filament JobSystem](https://github.com/google/filament/tree/4ba9a34739acd325f3fad13cbd5fde3ca8b33eac/libs/utils).
+A source-only C++14 extraction of the [Filament JobSystem](https://github.com/google/filament/tree/4ba9a34739acd325f3fad13cbd5fde3ca8b33eac/libs/utils).
 The scheduler retains per-thread work-stealing queues, a one-job fast path, parent/child
 completion, cooperative waits, and dynamically chunked `parallel_for`.
 
@@ -27,6 +27,12 @@ logging framework, tracing backend or rendering engine is required.
 
 ## Use the source
 
+The minimum language standard is C++14. C++17 builds are also tested. The public
+C++ namespace is `utils`. When upgrading, change `fjl::JobSystem` to `utils::JobSystem`
+and `fjl::jobs` to `utils::jobs`. Keep the same include paths and CMake targets.
+Use only one implementation of `utils::JobSystem` per binary to avoid collisions
+with Filament's own utils library.
+
 Place the repository under `third_party/filament-jobs-lite` and add these lines after
 defining your application target.
 
@@ -40,7 +46,7 @@ the consumer's compilation even with `BUILD_SHARED_LIBS=ON`. It produces no sepa
 fjl DLL, import library, or static archive. Add it once per final binary. The examples
 and tests are only built when this repository is the top-level project.
 
-For a Visual Studio project without CMake, enable C++17, add `include` to the include
+For a Visual Studio project without CMake, enable C++14 or later, add `include` to the include
 directories and compile `src/JobSystem.cpp` once. Copy the entire `include/` and
 `src/` directories together with `LICENSE` and `NOTICE`. The implementation
 includes the allocator and platform `.inl` files directly.
@@ -48,7 +54,7 @@ includes the allocator and platform `.inl` files directly.
 On a POSIX toolchain with pthreads, a direct build looks like this.
 
 ```sh
-c++ -std=c++17 -pthread -Iinclude src/JobSystem.cpp examples/basic.cpp -o example
+c++ -std=c++14 -pthread -Iinclude src/JobSystem.cpp examples/basic.cpp -o example
 ```
 
 ## Example
@@ -58,10 +64,10 @@ c++ -std=c++17 -pthread -Iinclude src/JobSystem.cpp examples/basic.cpp -o exampl
 #include <vector>
 
 int main() {
-    fjl::JobSystem js(3);  // Three background workers plus the caller
+    utils::JobSystem js(3);  // Three background workers plus the caller
     js.adopt();
     std::vector<int> data(1000);
-    auto* job = fjl::jobs::parallel_for(js, nullptr, 0u, 1000u,
+    auto* job = utils::jobs::parallel_for(js, nullptr, 0u, 1000u,
             [&data](uint32_t first, uint32_t count) {
                 for (uint32_t i = first; i < first + count; ++i) {
                     data[i] = int(i + 1);
@@ -132,7 +138,7 @@ js.runAndWait(group);
 From the repository root with CMake 3.15 or newer (CTest commands below use CMake 3.20+).
 
 ```sh
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=14
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```

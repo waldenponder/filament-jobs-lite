@@ -1,4 +1,5 @@
 #include <fjl/JobSystem.h>
+#include <fjl/detail/algorithm.h>
 
 #include <atomic>
 #include <array>
@@ -11,15 +12,30 @@
 #include <thread>
 #include <vector>
 
-using fjl::JobSystem;
+using utils::JobSystem;
 using Job = JobSystem::Job;
-using fjl::jobs::parallel_for;
+using utils::jobs::parallel_for;
 using namespace std::chrono_literals;
 
 #define CHECK(expr) do { if (!(expr)) { \
     std::cerr << "Check failed at line " << __LINE__ << ": " #expr << std::endl; \
     std::abort(); \
 } } while (false)
+
+void compatibility() {
+    // Taking addresses exercises the pre-C++17 definitions across translation units.
+    using Splitter = utils::jobs::CountSplitter<16>;
+    const volatile uint32_t* threads = &JobSystem::MAX_THREADS;
+    const volatile size_t* chunk = &Splitter::CHUNK_SIZE;
+    CHECK(*threads == 32 && *chunk == 16);
+
+    // Test the portable fallback even when this compiler has a ctz intrinsic.
+    for (unsigned i = 0; i < 32; ++i) {
+        const unsigned mask = 1u << i;
+        CHECK(utils::detail::details::ctz(mask) == i);
+        CHECK(utils::detail::ctz(mask) == i);
+    }
+}
 
 void ranges(uint32_t workers) {
     JobSystem js(workers);
@@ -38,7 +54,7 @@ void ranges(uint32_t workers) {
         for (uint32_t i = start; i < start + count; ++i) {
             ++hits[i];
         }
-    }, fjl::jobs::CountSplitter<7>{});
+    }, utils::jobs::CountSplitter<7>{});
     CHECK(task);
     js.run(task);
     CHECK(!task);
@@ -295,6 +311,7 @@ void drain(uint32_t workers) {
 }
 
 int main() {
+    compatibility();
     ranges(JobSystem::SINGLE_THREADED);
     ranges(4);
     cancellationAndLifetime();

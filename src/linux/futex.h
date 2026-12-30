@@ -31,7 +31,8 @@
 
 struct timespec;
 
-namespace fjl::detail {
+namespace utils {
+namespace detail {
 namespace linuxutil {
 
 inline int futex(volatile void* ftx, int op, int value,
@@ -66,6 +67,7 @@ inline int futex_wait_ex(volatile void* ftx, bool shared, int value,
 }
 
 } // namespace linuxutil
-} // namespace fjl::detail
+} // namespace detail
+} // namespace utils
 
 #endif // FJL_LINUX_FUTEX_H

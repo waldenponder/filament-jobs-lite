@@ -30,7 +30,8 @@
 #include <stddef.h>
 #include <stdlib.h>
 
-namespace fjl::detail {
+namespace utils {
+namespace detail {
 
 inline void* aligned_alloc(size_t size, size_t align) noexcept {
     // 'align' must be a power of two and a multiple of sizeof(void*)
@@ -63,7 +64,7 @@ inline void aligned_free(void* p) noexcept {
  * to their alignof(). e.g.
  *
  *      template<typename T>
- *      using aligned_vector = std::vector<T, fjl::detail::STLAlignedAllocator<T>>;
+ *      using aligned_vector = std::vector<T, utils::detail::STLAlignedAllocator<T>>;
  *
  *      aligned_vector<Foo> foos;
  *
@@ -94,7 +95,7 @@ public:
 
     inline pointer allocate(size_type n) {
         if (n > size_type(-1) / sizeof(value_type)) throw std::bad_array_new_length();
-        auto* p = static_cast<pointer>(fjl::detail::aligned_alloc(n * sizeof(value_type), alignof(TYPE)));
+        auto* p = static_cast<pointer>(utils::detail::aligned_alloc(n * sizeof(value_type), alignof(TYPE)));
         if (!p && n) throw std::bad_alloc();
         return p;
     }
@@ -115,6 +116,7 @@ public:
     }
 };
 
-} // namespace fjl::detail
+} // namespace detail
+} // namespace utils
 
 #endif // FJL_MEMALIGN_H

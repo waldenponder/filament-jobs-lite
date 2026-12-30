@@ -21,12 +21,16 @@
 #include <limits.h>
 #include <type_traits>
 
-namespace fjl::detail {
+namespace utils {
+namespace detail {
 namespace details {
-template<typename T, typename = std::enable_if_t<std::is_unsigned_v<T>>>
+template<typename T, typename = std::enable_if_t<std::is_unsigned<T>::value>>
 constexpr inline T ctz(T x) noexcept {
     static_assert(sizeof(T) * CHAR_BIT <= 64, "details::ctz() only support up to 64 bits");
-    T c = sizeof(T) * CHAR_BIT;
+    if (x == 0) return sizeof(T) * CHAR_BIT;
+    // Start with the full mask width. For narrower inputs the high steps
+    // subtract the unused bits, without C++17 compile-time branches.
+    T c = 63;
 #if defined(_MSC_VER)
     // equivalent to x & -x, but MSVC yield a warning for using unary minus operator on unsigned types
     x &= (~x + 1);
@@ -34,16 +38,9 @@ constexpr inline T ctz(T x) noexcept {
     // equivalent to x & (~x + 1), but some compilers generate a better sequence on ARM
     x &= -x;
 #endif
-    if (x) c--;
-    if constexpr (sizeof(T) * CHAR_BIT >= 64) {
-        if (x & 0x00000000FFFFFFFFull) c -= 32;
-    }
-    if constexpr (sizeof(T) * CHAR_BIT >= 32) {
-        if (x & 0x0000FFFF0000FFFFull) c -= 16;
-    }
-    if constexpr (sizeof(T) * CHAR_BIT >= 16) {
-        if (x & 0x00FF00FF00FF00FFull) c -= 8;
-    }
+    if (x & 0x00000000FFFFFFFFull) c -= 32;
+    if (x & 0x0000FFFF0000FFFFull) c -= 16;
+    if (x & 0x00FF00FF00FF00FFull) c -= 8;
     if (x & 0x0F0F0F0F0F0F0F0Full) c -= 4;
     if (x & 0x3333333333333333ull) c -= 2;
     if (x & 0x5555555555555555ull) c -= 1;
@@ -58,4 +55,5 @@ unsigned int FJL_ALWAYS_INLINE ctz(unsigned int x) noexcept {
     return details::ctz(x);
 #endif
 }
-} // namespace fjl::detail
+} // namespace detail
+} // namespace utils

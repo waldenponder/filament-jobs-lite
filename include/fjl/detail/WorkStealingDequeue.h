@@ -25,7 +25,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-namespace fjl::detail {
+namespace utils {
+namespace detail {
 
 /*
  * A templated, lockless, fixed-size work-stealing dequeue
@@ -205,9 +206,11 @@ TYPE WorkStealingDequeue<TYPE, COUNT>::steal() noexcept {
         // failure: the item we just tried to steal was pop()'ed under our feet,
         // simply discard it; nothing to do -- it's okay to try again.
         // However, item might be corrupted, so it must be trivially destructible
-        static_assert(std::is_trivially_destructible_v<TYPE>);
+        static_assert(std::is_trivially_destructible<TYPE>::value,
+                "A failed steal must be able to discard the item trivially");
     }
 }
 
 
-} // namespace fjl::detail
+} // namespace detail
+} // namespace utils

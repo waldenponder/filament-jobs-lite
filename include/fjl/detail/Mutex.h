@@ -28,7 +28,8 @@
 
 #include <mutex>
 
-namespace fjl::detail {
+namespace utils {
+namespace detail {
 
 /**
  * UniqueLock is an annotated wrapper subclass of C++ standard std::unique_lock.
@@ -45,7 +46,7 @@ namespace fjl::detail {
  * fields (FJL_GUARDED_BY) in methods that also synchronize via condition variables
  * (which strictly require std::unique_lock) without triggering static analysis errors.
  *
- * fjl::detail::UniqueLock solves this by acting as a strictly lexical, scoped subclass
+ * utils::detail::UniqueLock solves this by acting as a strictly lexical, scoped subclass
  * of std::unique_lock. It is explicitly decorated with Clang's SCOPED_CAPABILITY,
  * ACQUIRE, and RELEASE attributes. This allows low-level synchronization methods
  * (like condition waits) to be fully verified by compile-time thread checks.
@@ -70,7 +71,7 @@ public:
  * exclusive locks are held throughout the scope of a standard lock_guard object,
  * resulting in compiler errors when accessing guarded fields (FJL_GUARDED_BY) on Android.
  *
- * fjl::detail::LockGuard solves this by subclassing std::lock_guard and explicitly adding the
+ * utils::detail::LockGuard solves this by subclassing std::lock_guard and explicitly adding the
  * FJL_SCOPED_CAPABILITY, FJL_ACQUIRE, and FJL_RELEASE attributes. This guarantees
  * platform-independent, warning-free compile-time thread checking for scoped locks.
  */
@@ -81,4 +82,5 @@ public:
     ~LockGuard() FJL_RELEASE() {}
 };
 
-} // namespace fjl::detail
+} // namespace detail
+} // namespace utils

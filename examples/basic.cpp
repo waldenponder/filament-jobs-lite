@@ -5,11 +5,11 @@
 #include <vector>
 
 int main() {
-    fjl::JobSystem js;
+    utils::JobSystem js;
     js.adopt();
 
     std::vector<int> values(1000);
-    auto* job = fjl::jobs::parallel_for(js, nullptr, 0u, uint32_t(values.size()),
+    auto* job = utils::jobs::parallel_for(js, nullptr, 0u, uint32_t(values.size()),
             [&values](uint32_t first, uint32_t count) {
                 for (uint32_t i = first; i < first + count; ++i) {
                     values[i] = int(i + 1);

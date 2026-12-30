@@ -20,7 +20,8 @@
 
 #include <fjl/detail/linux/Condition.h>
 
-namespace fjl::detail {
+namespace utils {
+namespace detail {
 
 int Condition::futex_wait(uint32_t old_state, bool realtimeClock, struct timespec* ts) noexcept {
     return linuxutil::futex_wait_ex(&mState, false, int(old_state), realtimeClock, ts);
@@ -43,4 +44,5 @@ void Condition::pulse(int threadCount) noexcept {
     linuxutil::futex_wake_ex(&mState, false, threadCount);
 }
 
-} // namespace fjl::detail
+} // namespace detail
+} // namespace utils

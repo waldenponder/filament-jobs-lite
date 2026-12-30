@@ -25,7 +25,8 @@
 
 #include <stdint.h>
 
-namespace fjl::detail {
+namespace utils {
+namespace detail {
 namespace linuxutil {
 
 /*
@@ -76,6 +77,7 @@ private:
 
 using Mutex = linuxutil::Mutex;
 
-} // namespace fjl::detail
+} // namespace detail
+} // namespace utils
 
 #endif // FJL_LINUX_MUTEX_H

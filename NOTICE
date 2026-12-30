@@ -7,7 +7,7 @@ https://github.com/google/filament/tree/4ba9a34739acd325f3fad13cbd5fde3ca8b33eac
 Upstream sources:
   include/utils/JobSystem.h          -> include/fjl/JobSystem.h
   src/JobSystem.cpp                  -> src/JobSystem.cpp
-  include/utils/WorkStealingDequeue.h -> src/WorkStealingDequeue.h
+  include/utils/WorkStealingDequeue.h -> include/fjl/detail/WorkStealingDequeue.h
   include/private/utils/ThreadMap.h   -> src/ThreadMap.h
   include/utils/Allocator.h          -> include/fjl/detail/Allocator.h
   src/Allocator.cpp                  -> src/Allocator.inl
@@ -17,7 +17,7 @@ Upstream sources:
   src/linux/{Mutex,Condition}.cpp    -> src/linux/{Mutex,Condition}.inl
   src/linux/futex.h                  -> src/linux/futex.h
 
-Changes include the fjl namespace, a reduced API and allocator policy set,
+Changes include a reduced API and allocator policy set, C++14 compatibility,
 separate atomic free-list links, cancellation cleanup, shutdown draining,
-atomic deque slots, a wide range cursor and standalone C++17 build support.
+atomic deque slots, a wide range cursor and standalone build support.
 No affiliation with or endorsement by Google is implied.

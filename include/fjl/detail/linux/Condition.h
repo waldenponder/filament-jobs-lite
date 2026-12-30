@@ -29,7 +29,8 @@
 
 #include <time.h>
 
-namespace fjl::detail {
+namespace utils {
+namespace detail {
 
 /*
  * A very simple condition variable class that can be used as an (almost) drop-in replacement
@@ -136,6 +137,7 @@ private:
     }
 };
 
-} // namespace fjl::detail
+} // namespace detail
+} // namespace utils
 
 #endif // FJL_LINUX_CONDITION_H

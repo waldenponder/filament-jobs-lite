@@ -21,7 +21,8 @@
 
 #include <mutex>
 
-namespace fjl::detail {
+namespace utils {
+namespace detail {
 namespace generic {
 
 using Mutex = std::mutex;
@@ -30,6 +31,7 @@ using Mutex = std::mutex;
 
 using Mutex = generic::Mutex;
 
-} // namespace fjl::detail
+} // namespace detail
+} // namespace utils
 
 #endif // FJL_GENERIC_MUTEX_H

@@ -21,10 +21,12 @@
 
 #include <stddef.h>
 
-namespace fjl::detail {
+namespace utils {
+namespace detail {
 
 constexpr size_t CACHELINE_SIZE = 64;
 
-} // namespace fjl::detail
+} // namespace detail
+} // namespace utils
 
 #endif // FJL_ARCHITECTURE_H

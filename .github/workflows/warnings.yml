@@ -1,4 +1,4 @@
-name: Strict C++17 builds
+name: Strict C++14 and C++17 builds
 
 on:
   workflow_dispatch:
@@ -11,13 +11,14 @@ permissions:
 
 jobs:
   verify:
-    name: ${{ matrix.compiler }} / ${{ matrix.config }}
+    name: ${{ matrix.compiler }} / C++${{ matrix.standard }} / ${{ matrix.config }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         compiler: [MSVC, GCC, Clang]
+        standard: [14, 17]
         config: [Debug, Release]
         include:
           - compiler: MSVC
@@ -36,7 +37,7 @@ jobs:
         if: runner.os == 'Windows'
         run: >-
           cmake -S . -B build -G "Visual Studio 17 2022" -A x64
-          -DCMAKE_CXX_STANDARD=17 -DCMAKE_CXX_STANDARD_REQUIRED=ON
+          -DCMAKE_CXX_STANDARD=${{ matrix.standard }} -DCMAKE_CXX_STANDARD_REQUIRED=ON
           -DCMAKE_CXX_EXTENSIONS=OFF -DBUILD_SHARED_LIBS=ON -DBUILD_TESTING=ON
           "-DCMAKE_CXX_FLAGS=/EHsc /W4 /WX /permissive-"
       - name: Configure Linux
@@ -44,7 +45,7 @@ jobs:
         run: >-
           cmake -S . -B build -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
           -DCMAKE_BUILD_TYPE=${{ matrix.config }}
-          -DCMAKE_CXX_STANDARD=17 -DCMAKE_CXX_STANDARD_REQUIRED=ON
+          -DCMAKE_CXX_STANDARD=${{ matrix.standard }} -DCMAKE_CXX_STANDARD_REQUIRED=ON
           -DCMAKE_CXX_EXTENSIONS=OFF -DBUILD_SHARED_LIBS=ON -DBUILD_TESTING=ON
           "-DCMAKE_CXX_FLAGS=-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Werror"
       - name: Compile source, example and tests
