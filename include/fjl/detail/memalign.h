@@ -43,7 +43,9 @@ inline void* aligned_alloc(size_t size, size_t align) noexcept {
 #if defined(_WIN32)
     p = ::_aligned_malloc(size, align);
 #else
-    (void) ::posix_memalign(&p, align, size);
+    if (::posix_memalign(&p, align, size) != 0) {
+        return nullptr;
+    }
 #endif
     return p;
 }
